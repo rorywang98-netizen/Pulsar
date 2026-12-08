@@ -353,9 +353,16 @@ public final class AccountPoolExporter: @unchecked Sendable {
     public func writeSnapshot(
         registry: RegistryData,
         snapshots: [String: QuotaSnapshot],
-        now: Date = Date()
+        now: Date = Date(),
+        removing removed: AccountRecord? = nil
     ) throws -> AccountPoolExportPayload {
-        let existing = readCachedPayload()
+        var existing = readCachedPayload()
+        if let removed, let cache = existing, registry.accounts(for: removed.provider).isEmpty {
+            var providers = cache.providers
+            providers.removeValue(forKey: removed.provider.rawValue)
+            existing = AccountPoolExportPayload(generatedAt: cache.generatedAt, providers: providers,
+                                                antigravityRegistry: removed.provider == .antigravity ? [] : cache.antigravityRegistry)
+        }
         let payload = buildPayload(registry: registry, snapshots: snapshots, now: now, fallbackCached: existing)
         try persistPayload(payload)
         return payload

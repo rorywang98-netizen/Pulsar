@@ -73,7 +73,7 @@ public enum PopoverTab: String, CaseIterable, Identifiable, Hashable, Sendable {
 @MainActor
 public final class AppStore: ObservableObject {
     public nonisolated static let bundleIdentifier = "com.rory.roryorbit"
-    public nonisolated static let appVersion = "1.5.1"
+    public nonisolated static let appVersion = "1.6.1"
 
     public nonisolated static var defaultAvatarCacheDirectoryURL: URL {
         RegistryData.defaultDirectoryURL.appendingPathComponent("avatars", isDirectory: true)
@@ -116,11 +116,15 @@ public final class AppStore: ObservableObject {
     private var windowSizeSaveTask: Task<Void, Never>?
     private var hasPendingWindowSizeSave: Bool = false
     private var hasSampledLiveSpeedOnce: Bool = false
+    private var popoverIsVisible = false
+    private var cachedTokenSummary: (selection: TokenUsageDateSelection, client: TokenClientID?, summary: TokenRangeSummary)?
+    private var cachedTokenHeatmap: (client: TokenClientID?, points: [TokenDailyPoint])?
     private var loadedAvatarURLByAccountId: [String: String] = [:]
     private var inFlightAvatarKeys: Set<String> = []
     private var lastRefreshedAtByProvider: [ProviderID: Date] = [:]
     private var lastAutoStaleRefreshAttemptByProvider: [ProviderID: Date] = [:]
 
+    let menuBarClockTick = PassthroughSubject<Void, Never>()
     @Published public var registry: RegistryData
     @Published public var snapshots: [String: QuotaSnapshot] = [:]
     @Published public var clientStatuses: [ProviderID: ClientRuntimeStatus] = [:]
@@ -135,10 +139,18 @@ public final class AppStore: ObservableObject {
     @Published public var hasLegacySourcesToMigrate: Bool = false
     @Published public var migrationBannerDismissed: Bool = false
     @Published public var apiKeyConfiguredMap: [ProviderID: Bool] = [:]
-    @Published public var tokenUsage: TokenUsageSnapshot? = nil
+    @Published public var tokenUsage: TokenUsageSnapshot? = nil {
+        didSet {
+            cachedTokenSummary = nil
+            cachedTokenHeatmap = nil
+        }
+    }
     @Published public var tokenUsageDateSelection: TokenUsageDateSelection = .defaultSelection
+    @Published public var tokenClientFilter: TokenClientID? = nil
     @Published public var isScanningTokenUsage: Bool = false
-    @Published public var selectedPopoverTab: PopoverTab = .quota
+    @Published public var selectedPopoverTab: PopoverTab = .quota {
+        didSet { updateLiveSpeedPolling() }
+    }
     @Published public private(set) var avatarImages: [String: NSImage] = [:]
     @Published public private(set) var liveTokenSpeed: LiveTokenSpeedSnapshot = .empty()
     @Published public private(set) var updatePhase: ReleaseUpdatePhase = .idle
@@ -244,12 +256,12 @@ public final class AppStore: ObservableObject {
 
         if startScheduler {
             restartScheduler()
-            startLiveSpeedPolling()
             startResetExpiryWatcher()
             restartUpdateCheckScheduler()
             startupTokenScanTask = Task { [weak self] in
                 await self?.refreshTokenUsage()
             }
+            updateLiveSpeedPolling()
         }
     }
 
@@ -572,6 +584,10 @@ public final class AppStore: ObservableObject {
                 if Task.isCancelled { break }
                 guard let self else { break }
                 self.checkAndRefreshExpiredResetWindows()
+                let settings = self.registry.settings
+                if settings.menuBarDisplayMode == .custom && settings.menuBarCustom.modules.contains(.nextResetCountdown) {
+                    self.menuBarClockTick.send()
+                }
             }
         }
     }
@@ -709,12 +725,40 @@ public final class AppStore: ObservableObject {
 
     // MARK: - Local Token Usage Scan & Live Speed Polling (100% Offline Read-Only)
 
-    private func startLiveSpeedPolling() {
-        liveSpeedTimerTask?.cancel()
-        liveSpeedTimerTask = Task { [weak self] in
+    func setPopoverVisible(_ visible: Bool) {
+        guard popoverIsVisible != visible else { return }
+        popoverIsVisible = visible
+        if !visible {
+            cachedTokenSummary = nil
+            cachedTokenHeatmap = nil
+        }
+        updateLiveSpeedPolling()
+    }
+
+    var needsLiveTokenSpeed: Bool {
+        let settings = registry.settings
+        if popoverIsVisible && selectedPopoverTab == .tokenUsage {
+            let cards = settings.tokenDashboardCards.enabledCards
+            if cards.contains(.liveSpeed) || cards.contains(.deepBreakdown) { return true }
+        }
+        return settings.menuBarDisplayMode == .custom && settings.menuBarCustom.modules.contains {
+            $0 == .tokenRate || $0 == .tokenRate60s || $0 == .activeModel
+        }
+    }
+
+    private func updateLiveSpeedPolling() {
+        guard isSchedulerEnabled else { return }
+        guard needsLiveTokenSpeed else {
+            liveSpeedTimerTask?.cancel()
+            liveSpeedTimerTask = nil
+            return
+        }
+        guard liveSpeedTimerTask == nil else { return }
+        liveSpeedTimerTask = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                guard let self else { break }
-                await self.refreshLiveTokenSpeed(onlyPublishIfChanged: self.hasSampledLiveSpeedOnce)
+                if let self, !self.isScanningTokenUsage {
+                    await self.refreshLiveTokenSpeed(onlyPublishIfChanged: self.hasSampledLiveSpeedOnce)
+                }
                 if Task.isCancelled { break }
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
             }
@@ -724,10 +768,9 @@ public final class AppStore: ObservableObject {
     public func refreshLiveTokenSpeed(now: Date = Date(), onlyPublishIfChanged: Bool = false) async {
         let engine = self.tokenUsageEngine
         let sampled = await engine.sampleLiveSpeed(now: now)
+        guard !Task.isCancelled else { return }
+        if onlyPublishIfChanged && hasSampledLiveSpeedOnce && Self.liveSpeedSemanticallyEqual(liveTokenSpeed, sampled) { return }
         hasSampledLiveSpeedOnce = true
-        if onlyPublishIfChanged && Self.liveSpeedSemanticallyEqual(liveTokenSpeed, sampled) {
-            return
-        }
         liveTokenSpeed = sampled
     }
 
@@ -798,7 +841,24 @@ public final class AppStore: ObservableObject {
         for selection: TokenUsageDateSelection? = nil,
         clientFilter: TokenClientID? = nil
     ) -> TokenRangeSummary? {
-        tokenUsage?.summary(for: selection ?? tokenUsageDateSelection, clientFilter: clientFilter)
+        guard let tokenUsage else { return nil }
+        let selection = selection ?? tokenUsageDateSelection
+        if let cachedTokenSummary, cachedTokenSummary.selection == selection, cachedTokenSummary.client == clientFilter {
+            return cachedTokenSummary.summary
+        }
+        let summary = tokenUsage.summary(for: selection, clientFilter: clientFilter)
+        cachedTokenSummary = (selection, clientFilter, summary)
+        return summary
+    }
+
+    func tokenUsageHeatmap(clientFilter: TokenClientID?) -> [TokenDailyPoint] {
+        guard let tokenUsage else { return [] }
+        if let cachedTokenHeatmap, cachedTokenHeatmap.client == clientFilter {
+            return cachedTokenHeatmap.points
+        }
+        let points = tokenUsage.heatmap(days: 112, clientFilter: clientFilter)
+        cachedTokenHeatmap = (clientFilter, points)
+        return points
     }
 
     // MARK: - Refresh Pipeline
@@ -989,6 +1049,8 @@ public final class AppStore: ObservableObject {
             effectiveAccountTimeout = min(14.0, max(0.25, timeoutSeconds * 0.55))
         }
 
+        let firstBackgroundBatch = provider == .antigravity && !userInitiated && lastRefreshedAtByProvider[provider] == nil
+        let providerStarted = ProcessInfo.processInfo.systemUptime
         let batchResult = await Self.runWithHardTimeout(seconds: timeoutSeconds) { () async -> ProviderRefreshBatchResult in
             let currentAdapter = adapterBox.value
             let runtimeStatus = await currentAdapter.detectClientStatus()
@@ -1035,33 +1097,70 @@ public final class AppStore: ObservableObject {
 
             var fetchedSnapshots: [(AccountRecord, QuotaSnapshot?)] = []
             var fetchedAvatarURLs: [String: String] = [:]
-            await withTaskGroup(of: (AccountRecord, QuotaSnapshot?, String?).self) { group in
-                for account in effectiveAccounts {
-                    let isLive = account.isActiveLive
-                    let needsAvatarFetch = (provider == .antigravity)
-                        && (Formatters.sanitizedHTTPSURLString(account.avatarURL) == nil)
-                    group.addTask {
-                        // Isolate each account's fetch under its own hard timeout so 1 slow account
-                        // can never starve or discard fresh snapshots from all sibling accounts.
-                        let snap = await Self.runWithHardTimeout(seconds: effectiveAccountTimeout) {
-                            await adapterBox.value.fetchQuota(for: account, isActiveLive: isLive)
+            let fetchAccount: @Sendable (AccountRecord) async -> (AccountRecord, QuotaSnapshot?, String?) = { account in
+                let isLive = account.isActiveLive
+                let needsAvatarFetch = (provider == .antigravity)
+                    && (Formatters.sanitizedHTTPSURLString(account.avatarURL) == nil)
+                // Isolate each account's fetch under its own hard timeout so 1 slow account
+                // can never starve or discard fresh snapshots from all sibling accounts.
+                let snap = await Self.runWithHardTimeout(seconds: effectiveAccountTimeout) {
+                    await adapterBox.value.fetchQuota(for: account, isActiveLive: isLive)
+                }
+                var avatarURL: String? = nil
+                if snap != nil,
+                   needsAvatarFetch,
+                   let agProvider = adapterBox.value as? AntigravityProvider {
+                    let avatarTimeout = min(5.0, effectiveAccountTimeout)
+                    avatarURL = await Self.runWithHardTimeout(seconds: avatarTimeout) {
+                        await agProvider.fetchUserPictureURL(for: account, isActiveLive: isLive)
+                    } ?? nil
+                }
+                return (account, snap, avatarURL)
+            }
+            // A cold Antigravity batch can duplicate the same large, short-lived setup per account.
+            // Start one, then use completed slots immediately. Reserve the full account and avatar
+            // budgets so even stalled leading accounts cannot starve later independent results.
+            let elapsed = ProcessInfo.processInfo.systemUptime - providerStarted
+            let startBudget = timeoutSeconds - elapsed - effectiveAccountTimeout - min(5, effectiveAccountTimeout)
+            let admissionWindow = firstBackgroundBatch ? min(6, max(0, startBudget)) : 0
+            let accountCount = effectiveAccounts.count
+            let initialCount = admissionWindow > 0 ? min(1, accountCount) : accountCount
+            await withTaskGroup(of: (AccountRecord, QuotaSnapshot?, String?)?.self) { group in
+                for account in effectiveAccounts.prefix(initialCount) {
+                    group.addTask { await fetchAccount(account) }
+                }
+                // A nil event admits the next queued account on a deadline independent of its peers.
+                var admitted = initialCount
+                var minimumAdmitted = initialCount
+                let queued = accountCount - initialCount
+                if queued > 0 {
+                    for tick in 1...queued {
+                        let delay = admissionWindow * Double(tick) / Double(queued)
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                            return nil
                         }
-                        var avatarURL: String? = nil
-                        if snap != nil,
-                           needsAvatarFetch,
-                           let agProvider = adapterBox.value as? AntigravityProvider {
-                            let avatarTimeout = min(5.0, effectiveAccountTimeout)
-                            avatarURL = await Self.runWithHardTimeout(seconds: avatarTimeout) {
-                                await agProvider.fetchUserPictureURL(for: account, isActiveLive: isLive)
-                            } ?? nil
-                        }
-                        return (account, snap, avatarURL)
                     }
                 }
-                for await (account, snap, avatarURL) in group {
-                    fetchedSnapshots.append((account, snap))
-                    if let avatarURL = Formatters.sanitizedHTTPSURLString(avatarURL) {
-                        fetchedAvatarURLs[account.id] = avatarURL
+                while let event = await group.next() {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    if let (account, snap, avatarURL) = event {
+                        fetchedSnapshots.append((account, snap))
+                        if let avatarURL = Formatters.sanitizedHTTPSURLString(avatarURL) {
+                            fetchedAvatarURLs[account.id] = avatarURL
+                        }
+                        if fetchedSnapshots.count == accountCount {
+                            group.cancelAll()
+                            break
+                        }
+                    } else {
+                        minimumAdmitted += 1
+                        if admitted >= minimumAdmitted { continue }
+                    }
+                    if admitted < accountCount {
+                        let next = effectiveAccounts[admitted]
+                        admitted += 1
+                        group.addTask { await fetchAccount(next) }
                     }
                 }
             }
@@ -1180,7 +1279,7 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    private func persistAccountPoolSnapshotQuietly() {
+    private func persistAccountPoolSnapshotQuietly(removing removed: AccountRecord? = nil) {
         guard shouldPersistAccountPoolExport else { return }
         let registryCopy = self.registry
         let snapshotsCopy = self.snapshots
@@ -1188,7 +1287,8 @@ public final class AppStore: ObservableObject {
         accountPoolExportQueue.async {
             _ = try? exporter.writeSnapshot(
                 registry: registryCopy,
-                snapshots: snapshotsCopy
+                snapshots: snapshotsCopy,
+                removing: removed
             )
         }
     }
@@ -1454,7 +1554,13 @@ public final class AppStore: ObservableObject {
         avatarImages.removeValue(forKey: account.id)
         loadedAvatarURLByAccountId.removeValue(forKey: account.id)
         refreshBestRemainingBadges()
-        persistRegistryQuietly()
+        do {
+            try registry.save(to: registryURL)
+        } catch {
+            setBanner("保存配置失败：\(error.localizedDescription)", isError: true)
+            return
+        }
+        persistAccountPoolSnapshotQuietly(removing: account)
         if provider == .claude {
             await refreshProvider(.claude)
             setBanner("已移除 Claude CLI 配置：\(account.displayName)（本地目录已保留）", isError: false)
@@ -1692,6 +1798,7 @@ public final class AppStore: ObservableObject {
         hasPendingWindowSizeSave = false
 
         registry.settings = updated
+        updateLiveSpeedPolling()
         ensureDefaultAccountsForEnabledNonSwitchableProviders()
         if updated.menuBarCustom.antigravityPool != oldAntigravityPool {
             refreshBestRemainingBadges()
@@ -2316,6 +2423,14 @@ public final class AppStore: ObservableObject {
 
     /// Full structured menu bar summary including `providerKind` for official brand icon rendering in `main.swift` and `SettingsView`.
     public func menuBarSummaryDetail() -> MenuBarSummary {
+        var summary = makeMenuBarSummary()
+        let masked = PulsarPrivacy.isEnabled
+        summary.title = PulsarPrivacy.text(summary.title, masked: masked)
+        summary.tooltip = PulsarPrivacy.text(summary.tooltip, masked: masked)
+        return summary
+    }
+
+    private func makeMenuBarSummary() -> MenuBarSummary {
         let settings = registry.settings
         let warnThresholdPct = Int((settings.lowQuotaWarnThreshold * 100.0).rounded())
         let enabled = enabledProvidersOrdered
@@ -2451,7 +2566,7 @@ public final class AppStore: ObservableObject {
             settings: settings,
             enabledProviders: enabled
         )
-        return formatCustomModuleSegment(
+        let preview = formatCustomModuleSegment(
             module: module,
             config: cfg,
             settings: settings,
@@ -2460,6 +2575,7 @@ public final class AppStore: ObservableObject {
             warnThresholdPct: warnThresholdPct,
             forPreview: true
         )?.text ?? "隐藏"
+        return PulsarPrivacy.text(preview, masked: PulsarPrivacy.isEnabled)
     }
 
     /// Legacy compatibility alias forwarding to `menuBarModulePreviewText(for:)`.
@@ -2469,15 +2585,8 @@ public final class AppStore: ObservableObject {
 
     // MARK: - Private Helpers
 
-    private var effectiveLiveTokenSpeed: LiveTokenSpeedSnapshot {
-        if liveTokenSpeed.isGenerating
-            || liveTokenSpeed.currentModel != nil
-            || liveTokenSpeed.rollingOutputTokPerSec60s >= 0.05
-            || liveTokenSpeed.rollingTotalTokPerSec60s >= 0.05
-            || !liveTokenSpeed.recentModels.isEmpty {
-            return liveTokenSpeed
-        }
-        return tokenUsage?.speedSnapshot ?? liveTokenSpeed
+    var effectiveLiveTokenSpeed: LiveTokenSpeedSnapshot {
+        hasSampledLiveSpeedOnce ? liveTokenSpeed : (tokenUsage?.speedSnapshot ?? liveTokenSpeed)
     }
 
     private func computeAggregateWarningStats(
@@ -2969,12 +3078,7 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    /// Formats an exact currency amount with thousands grouping separators (e.g. `¥15,112.66`, `$400.00`).
-    public nonisolated static func exactCurrencyString(amount: Double, currency: String) -> String {
-        let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let sign = amount < 0 ? "-" : ""
-        let absAmount = abs(amount)
-
+    private nonisolated static let exactCurrencyFormatter: NumberFormatter = {
         let nf = NumberFormatter()
         nf.locale = Locale(identifier: "en_US_POSIX")
         nf.numberStyle = .decimal
@@ -2983,7 +3087,15 @@ public final class AppStore: ObservableObject {
         nf.decimalSeparator = "."
         nf.minimumFractionDigits = 2
         nf.maximumFractionDigits = 2
-        let formatted = nf.string(from: NSNumber(value: absAmount)) ?? String(format: "%.2f", absAmount)
+        return nf
+    }()
+
+    /// Formats an exact currency amount with thousands grouping separators (e.g. `¥15,112.66`, `$400.00`).
+    public nonisolated static func exactCurrencyString(amount: Double, currency: String) -> String {
+        let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let sign = amount < 0 ? "-" : ""
+        let absAmount = abs(amount)
+        let formatted = exactCurrencyFormatter.string(from: NSNumber(value: absAmount)) ?? String(format: "%.2f", absAmount)
 
         let symbol = currencySymbol(for: code)
         if !symbol.isEmpty {

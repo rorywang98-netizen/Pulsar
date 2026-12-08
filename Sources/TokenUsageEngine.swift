@@ -222,6 +222,7 @@ private struct CachedFileState: Codable {
     var mtime: Double
     var size: UInt64
     var byteOffset: UInt64
+    var resumeFingerprint: String? = nil
     var buckets: [CachedUsageBucket]
     var claudeMessages: [CachedClaudeMessage]? = nil
     var codexState: CodexTailState? = nil
@@ -246,16 +247,44 @@ private struct CachedSQLiteState: Codable {
     var speedSamples: [SpeedSample]? = nil
 }
 
-private struct TokenScanCache: Codable {
+private struct TokenScanCache {
     static let currentVersion = 4
-    var version: Int
-    var files: [String: CachedFileState]
-    var sqliteCaches: [String: CachedSQLiteState]
+    var files = ScanCacheRecords<CachedFileState>()
+    var sqliteCaches: [String: CachedSQLiteState] = [:] {
+        didSet { requiresWrite = true }
+    }
+    private var requiresWrite = true
+    private(set) var originalWriteTime: TimeInterval?
 
-    init(version: Int = TokenScanCache.currentVersion, files: [String: CachedFileState] = [:], sqliteCaches: [String: CachedSQLiteState] = [:]) {
-        self.version = version
-        self.files = files
-        self.sqliteCaches = sqliteCaches
+    init() {}
+
+    init(contentsOf url: URL) throws {
+        let data = try Data(contentsOf: url, options: .alwaysMapped)
+        let members = try ScanCacheJSON.members(in: data, bounds: 0..<data.count)
+        let decoder = JSONDecoder()
+        guard let version = members["version"], try decoder.decode(Int.self, from: data[version]) == Self.currentVersion,
+              let records = members["files"], let sqlite = members["sqliteCaches"] else { throw ScanCacheJSON.Invalid.object }
+        files = try ScanCacheRecords(source: data, bounds: records)
+        sqliteCaches = try decoder.decode([String: CachedSQLiteState].self, from: data[sqlite])
+        let fileTime = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970
+        originalWriteTime = fileTime
+        if let field = members["legacyValidationTime"], let cutoff = try? decoder.decode(Double.self, from: data[field]), cutoff.isFinite {
+            originalWriteTime = min(cutoff, fileTime ?? cutoff)
+        }
+        requiresWrite = false
+    }
+
+    func write(to url: URL) throws {
+        guard requiresWrite || files.changed else { return }
+        try ScanCacheJSON.replace(url) { file in
+            // Rewriting another entry cannot make an untouched, pre-fingerprint row newer.
+            let cutoff = originalWriteTime.map { ",\"legacyValidationTime\":\($0)" } ?? ""
+            try file.write(contentsOf: Data("{\"version\":\(Self.currentVersion)\(cutoff),\"files\":{".utf8))
+            try files.write(to: file)
+            try file.write(contentsOf: Data("},\"sqliteCaches\":".utf8))
+            try file.write(contentsOf: JSONEncoder().encode(sqliteCaches))
+            try file.write(contentsOf: Data([125]))
+        }
     }
 }
 
@@ -372,7 +401,7 @@ public actor TokenUsageEngine {
             return memorySnapshot
         }
         guard FileManager.default.fileExists(atPath: snapshotCacheURL.path),
-              let data = try? Data(contentsOf: snapshotCacheURL),
+              let data = try? Data(contentsOf: snapshotCacheURL, options: .mappedIfSafe),
               let decoded = try? Self.makeDecoder().decode(TokenUsageSnapshot.self, from: data) else {
             return nil
         }
@@ -382,8 +411,16 @@ public actor TokenUsageEngine {
 
     /// Runs an incremental 100%-offline local log scan, merges with persisted 112-day historical seed,
     /// atomically writes `daily-history-archive.json` (`0600`), and returns the full `TokenUsageSnapshot`.
-    public func scanAndExportArchive(forceFullRescan: Bool = false, now: Date = Date()) async -> TokenUsageSnapshot {
-        let seedStore = loadOrImportSeedStore(now: now)
+    public func scanAndExportArchive(forceFullRescan: Bool = false, now requestedTime: Date? = nil) async -> TokenUsageSnapshot {
+        let lock = await TokenScanLock.acquire(in: appSupportURL)
+        defer {
+            if let lock {
+                _ = flock(lock, LOCK_UN)
+                close(lock)
+            }
+        }
+        let now = requestedTime ?? Date()
+        let seedStore = loadOrImportSeedStore(now: now, canPersist: lock != nil)
         var scanCache: TokenScanCache = forceFullRescan ? TokenScanCache() : loadScanCache()
         let todayKey = Self.shanghaiDateString(from: now)
         let nowSec = now.timeIntervalSince1970
@@ -483,17 +520,15 @@ public actor TokenUsageEngine {
         )
 
         // Prune deleted files from file cache.
-        for key in Array(scanCache.files.keys) where !activePaths.contains(key) {
-            scanCache.files.removeValue(forKey: key)
-        }
-        saveScanCacheQuietly(scanCache)
+        scanCache.files.prune(keeping: activePaths)
+        if lock != nil { saveScanCacheQuietly(scanCache) }
 
         // Aggregate all live buckets from cache, applying GLOBAL cross-file `message.id` deduplication
         // for Claude Code (prevents 3x-5x inflation from `/fork` and relocated session copies).
         var allLiveBuckets: [CachedUsageBucket] = []
         var globalClaudeById: [String: CachedClaudeMessage] = [:]
         var refreshedHistorySpeed: [String: [SpeedSample]] = [:]
-        for (path, entry) in scanCache.files {
+        scanCache.files.forEach(CachedFileState.self) { path, entry in
             allLiveBuckets.append(contentsOf: entry.buckets)
             if let s = entry.speedSamples, !s.isEmpty {
                 let recent = s.filter { $0.endedAtSec >= speedCutoffSec }
@@ -567,7 +602,7 @@ public actor TokenUsageEngine {
             todayKey: todayKey
         )
 
-        writeAccountPoolArchiveQuietly(mergedDays: mergedDays)
+        if lock != nil { writeAccountPoolArchiveQuietly(mergedDays: mergedDays) }
 
         let snapshot = buildSnapshot(
             mergedDays: mergedDays,
@@ -580,7 +615,7 @@ public actor TokenUsageEngine {
         )
 
         self.memorySnapshot = snapshot
-        saveSnapshotCacheQuietly(snapshot)
+        if lock != nil { saveSnapshotCacheQuietly(snapshot) }
         return snapshot
     }
 
@@ -590,6 +625,7 @@ public actor TokenUsageEngine {
     /// (mtime within 10 minutes + SQLite `time_updated > cutoff`), merging with 7-day cached per-model stats.
     /// Strictly read-only: never triggers a full-disk scan and never writes archive or cache files.
     public func sampleLiveSpeed(now: Date = Date()) async -> LiveTokenSpeedSnapshot {
+        guard !Task.isCancelled else { return .empty(sampledAt: now) }
         let nowSec = now.timeIntervalSince1970
         let wallNowSec = Date().timeIntervalSince1970
         let historyCutoffSec = nowSec - Self.speedHistoryWindowSec
@@ -600,7 +636,12 @@ public actor TokenUsageEngine {
         if !didHydrateHistorySpeed {
             didHydrateHistorySpeed = true
             let diskCache = loadScanCache()
-            for (path, entry) in diskCache.files {
+            struct SpeedFile: Decodable {
+                struct CodexModel: Decodable { let model: String }
+                var speedSamples: [SpeedSample]?
+                var codexState: CodexModel?
+            }
+            diskCache.files.forEach(SpeedFile.self) { path, entry in
                 if let s = entry.speedSamples, !s.isEmpty {
                     let recent = s.filter { $0.endedAtSec >= historyCutoffSec }
                     if !recent.isEmpty {
@@ -1692,7 +1733,7 @@ public actor TokenUsageEngine {
 
     // MARK: - Historical Seed Loading & Persistence (Lossless 112-day Migration)
 
-    private func loadOrImportSeedStore(now: Date) -> PersistedSeedStore {
+    private func loadOrImportSeedStore(now: Date, canPersist: Bool) -> PersistedSeedStore {
         if FileManager.default.fileExists(atPath: seedURL.path),
            let data = try? Data(contentsOf: seedURL),
            let decoded = try? Self.makeDecoder().decode(PersistedSeedStore.self, from: data),
@@ -1732,7 +1773,7 @@ public actor TokenUsageEngine {
                   !imported.days.isEmpty else {
                 continue
             }
-            saveSeedStoreQuietly(imported)
+            if canPersist { saveSeedStoreQuietly(imported) }
             return imported
         }
 
@@ -1858,23 +1899,11 @@ public actor TokenUsageEngine {
     // MARK: - Scan Cache Persistence
 
     private func loadScanCache() -> TokenScanCache {
-        guard FileManager.default.fileExists(atPath: scanCacheURL.path),
-              let data = try? Data(contentsOf: scanCacheURL),
-              let decoded = try? Self.makeDecoder().decode(TokenScanCache.self, from: data),
-              decoded.version == TokenScanCache.currentVersion else {
-            return TokenScanCache()
-        }
-        return decoded
+        (try? TokenScanCache(contentsOf: scanCacheURL)) ?? TokenScanCache()
     }
 
     private func saveScanCacheQuietly(_ cache: TokenScanCache) {
-        do {
-            try KeychainStore.ensureDirectory(at: appSupportURL, mode: 0o700)
-            let data = try JSONEncoder().encode(cache)
-            try KeychainStore.writeAtomicFile(data: data, to: scanCacheURL, mode: 0o600)
-        } catch {
-            // Non-fatal.
-        }
+        try? cache.write(to: scanCacheURL)
     }
 
     private func saveSnapshotCacheQuietly(_ snapshot: TokenUsageSnapshot) {
@@ -2043,25 +2072,24 @@ public actor TokenUsageEngine {
             activePaths.insert(path)
             count += 1
             guard let attrs = fileMtimeAndSize(at: path) else { continue }
-            if let existing = cache.files[path],
-               existing.mtime == attrs.mtime && existing.size == attrs.size {
+            if logIsCurrent(cache.files[path], at: url, attributes: attrs, cacheDate: cache.originalWriteTime) {
                 continue
             }
 
-            guard let data = try? Data(contentsOf: url) else { continue }
             let collectSpeed = attrs.mtime >= speedMtimeCutoffSec
-            let parsed = autoreleasepool {
+            guard let parsed = autoreleasepool(invoking: {
                 parseClaudeJSONL(
-                    data: data,
+                    url: url, size: attrs.size,
                     todayKey: todayKey,
                     collectSpeed: collectSpeed,
                     speedCutoffSec: speedCutoffSec
                 )
-            }
+            }) else { continue }
             cache.files[path] = CachedFileState(
                 mtime: attrs.mtime,
                 size: attrs.size,
-                byteOffset: attrs.size,
+                byteOffset: parsed.position.offset,
+                resumeFingerprint: parsed.position.fingerprint,
                 buckets: parsed.anonBuckets,
                 claudeMessages: parsed.messages,
                 codexState: nil,
@@ -2073,18 +2101,18 @@ public actor TokenUsageEngine {
     }
 
     private func parseClaudeJSONL(
-        data: Data,
+        url: URL, size: UInt64,
         todayKey: String,
         collectSpeed: Bool,
         speedCutoffSec: Double
-    ) -> (messages: [CachedClaudeMessage], anonBuckets: [CachedUsageBucket], speedSamples: [SpeedSample]) {
+    ) -> (messages: [CachedClaudeMessage], anonBuckets: [CachedUsageBucket], speedSamples: [SpeedSample], position: LogPosition)? {
         // Dedup streaming/multi-block assistant chunks by `message.id` within file;
         // caller additionally deduplicates globally across forked/relocated files.
         var dedupByMsgId: [String: CachedClaudeMessage] = [:]
         var anonBuilder = BucketAccumulator(homePath: homeDirectoryURL.path)
         var speedTracker = ClaudeSpeedTracker()
 
-        forEachJSONLine(in: data) { lineData in
+        let position = forEachFileLine(at: url, fromOffset: 0, endOffset: size, trackOffset: true) { lineData in
             let hasUsage = Self.utf8Contains(lineData, bytes: Self.needleUsage)
             let isAssistantHint = hasUsage && (
                 Self.utf8Contains(lineData, bytes: Self.needleTypeAssistantCompact)
@@ -2241,7 +2269,8 @@ public actor TokenUsageEngine {
         }
 
         let speedSamples = collectSpeed ? speedTracker.finalize(speedCutoffSec: speedCutoffSec) : []
-        return (Array(dedupByMsgId.values), anonBuilder.finalize(), speedSamples)
+        guard let position else { return nil }
+        return (Array(dedupByMsgId.values), anonBuilder.finalize(), speedSamples, position)
     }
 
     private func parseClaudeSpeedSamplesOnly(data: Data, speedCutoffSec: Double) -> [SpeedSample] {
@@ -2328,13 +2357,12 @@ public actor TokenUsageEngine {
             guard let attrs = fileMtimeAndSize(at: path) else { continue }
 
             let existing = cache.files[path]
-            if let existing, existing.mtime == attrs.mtime && existing.size == attrs.size {
+            if logIsCurrent(existing, at: url, attributes: attrs, cacheDate: cache.originalWriteTime) {
                 continue
             }
 
-            let canResume = existing != nil && attrs.size >= (existing?.byteOffset ?? 0) && existing?.codexState != nil
+            let canResume = canResumeLog(existing, at: url, size: attrs.size) && existing?.codexState != nil
             let startOffset: UInt64 = canResume ? (existing?.byteOffset ?? 0) : 0
-            guard let chunk = readFileBytes(at: url, fromOffset: startOffset) else { continue }
 
             var state = canResume ? existing!.codexState! : CodexTailState(
                 model: "gpt-6-codex",
@@ -2358,7 +2386,10 @@ public actor TokenUsageEngine {
                 : []
             let fileName = url.lastPathComponent
 
-            forEachJSONLine(in: chunk) { lineData in
+            let position = forEachFileLine(
+                at: url, fromOffset: startOffset, endOffset: attrs.size,
+                expectedPrefix: canResume ? existing?.resumeFingerprint : nil, trackOffset: true
+            ) { lineData in
                 let interesting = Self.utf8Contains(lineData, needle: "\"token_count\"")
                     || Self.utf8Contains(lineData, needle: "\"turn_context\"")
                     || Self.utf8Contains(lineData, needle: "\"session_meta\"")
@@ -2512,10 +2543,12 @@ public actor TokenUsageEngine {
             }
 
             let trimmedSpeed = Array(speedSamples.filter { $0.endedAtSec >= speedCutoffSec }.suffix(Self.speedMaxSamplesPerFile))
+            guard let position else { continue }
             cache.files[path] = CachedFileState(
                 mtime: attrs.mtime,
                 size: attrs.size,
-                byteOffset: attrs.size,
+                byteOffset: position.offset,
+                resumeFingerprint: position.fingerprint,
                 buckets: builder.finalize(),
                 codexState: state,
                 seenAntigravitySteps: nil,
@@ -2656,7 +2689,7 @@ public actor TokenUsageEngine {
         let fm = FileManager.default
 
         for root in allowedRoots {
-            let brainDir = root.appendingPathComponent("brain", isDirectory: true)
+            let brainDir = root.appendingPathComponent("brain", isDirectory: true).resolvingSymlinksInPath()
             guard let entries = try? fm.contentsOfDirectory(at: brainDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
                 continue
             }
@@ -2675,13 +2708,12 @@ public actor TokenUsageEngine {
                 guard let attrs = fileMtimeAndSize(at: path) else { continue }
 
                 let existing = cache.files[path]
-                if let existing, existing.mtime == attrs.mtime && existing.size == attrs.size {
+                if logIsCurrent(existing, at: transcriptURL, attributes: attrs, cacheDate: cache.originalWriteTime) {
                     continue
                 }
 
-                let canResume = existing != nil && attrs.size >= (existing?.byteOffset ?? 0)
+                let canResume = canResumeLog(existing, at: transcriptURL, size: attrs.size)
                 let startOffset: UInt64 = canResume ? (existing?.byteOffset ?? 0) : 0
-                guard let chunk = readFileBytes(at: transcriptURL, fromOffset: startOffset) else { continue }
 
                 var seenSteps = Set<Int>(canResume ? (existing?.seenAntigravitySteps ?? []) : [])
                 var builder = BucketAccumulator(homePath: homeDirectoryURL.path)
@@ -2712,7 +2744,10 @@ public actor TokenUsageEngine {
                     return genMetaIndex
                 }
 
-                forEachJSONLine(in: chunk) { lineData in
+                let position = forEachFileLine(
+                    at: transcriptURL, fromOffset: startOffset, endOffset: attrs.size,
+                    expectedPrefix: canResume ? existing?.resumeFingerprint : nil, trackOffset: true
+                ) { lineData in
                     let hasTokens = Self.utf8Contains(lineData, needle: "\"input_tokens\"")
                     let isPlannerHint = hasTokens && (
                         Self.utf8Contains(lineData, needle: "\"PLANNER_RESPONSE\"")
@@ -2871,10 +2906,12 @@ public actor TokenUsageEngine {
                 }
 
                 let finalSpeed = Array(speedByKey.values.sorted { $0.endedAtSec < $1.endedAtSec }.suffix(Self.speedMaxSamplesPerFile))
+                guard let position else { continue }
                 cache.files[path] = CachedFileState(
                     mtime: attrs.mtime,
                     size: attrs.size,
-                    byteOffset: attrs.size,
+                    byteOffset: position.offset,
+                    resumeFingerprint: position.fingerprint,
                     buckets: builder.finalize(),
                     codexState: nil,
                     seenAntigravitySteps: Array(seenSteps),
@@ -3542,7 +3579,7 @@ public actor TokenUsageEngine {
         speedCutoffSec: Double,
         speedMtimeCutoffSec: Double
     ) -> Int {
-        let sessionsRoot = homeDirectoryURL.appendingPathComponent(".grok/sessions", isDirectory: true)
+        let sessionsRoot = homeDirectoryURL.appendingPathComponent(".grok/sessions", isDirectory: true).resolvingSymlinksInPath()
         let fm = FileManager.default
         guard let cwdDirs = try? fm.contentsOfDirectory(at: sessionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
             return 0
@@ -3551,9 +3588,10 @@ public actor TokenUsageEngine {
         var count = 0
         for cwdDir in cwdDirs {
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: cwdDir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let resolvedCwdDir = cwdDir.resolvingSymlinksInPath()
+            guard fm.fileExists(atPath: resolvedCwdDir.path, isDirectory: &isDir), isDir.boolValue else { continue }
             let decodedCwd = cwdDir.lastPathComponent.removingPercentEncoding
-            guard let sessionDirs = try? fm.contentsOfDirectory(at: cwdDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            guard let sessionDirs = try? fm.contentsOfDirectory(at: resolvedCwdDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
                 continue
             }
             for sDir in sessionDirs {
@@ -3837,13 +3875,12 @@ public actor TokenUsageEngine {
             guard let attrs = fileMtimeAndSize(at: path) else { continue }
 
             let existing = cache.files[path]
-            if let existing, existing.mtime == attrs.mtime && existing.size == attrs.size {
+            if logIsCurrent(existing, at: url, attributes: attrs, cacheDate: cache.originalWriteTime) {
                 continue
             }
 
-            let canResume = existing != nil && attrs.size >= (existing?.byteOffset ?? 0)
+            let canResume = canResumeLog(existing, at: url, size: attrs.size)
             let startOffset: UInt64 = canResume ? (existing?.byteOffset ?? 0) : 0
-            guard let chunk = readFileBytes(at: url, fromOffset: startOffset) else { continue }
 
             // Sibling `../../state.json` carries session `cwd`.
             let agentDir = url.deletingLastPathComponent()
@@ -3863,7 +3900,10 @@ public actor TokenUsageEngine {
             var lastRequestMs: Double? = canResume ? existing?.kimiLastRequestMs : nil
             var lastUsageMs: Double? = canResume ? existing?.kimiLastUsageMs : nil
 
-            forEachJSONLine(in: chunk) { lineData in
+            let position = forEachFileLine(
+                at: url, fromOffset: startOffset, endOffset: attrs.size,
+                expectedPrefix: canResume ? existing?.resumeFingerprint : nil, trackOffset: true
+            ) { lineData in
                 if collectSpeed && Self.utf8Contains(lineData, needle: "\"llm.request\"") {
                     if let rec = (try? JSONSerialization.jsonObject(with: lineData, options: [])) as? [String: Any],
                        (rec["type"] as? String) == "llm.request",
@@ -3940,10 +3980,12 @@ public actor TokenUsageEngine {
             }
 
             let trimmedSpeed = Array(speedSamples.filter { $0.endedAtSec >= speedCutoffSec }.suffix(Self.speedMaxSamplesPerFile))
+            guard let position else { continue }
             cache.files[path] = CachedFileState(
                 mtime: attrs.mtime,
                 size: attrs.size,
-                byteOffset: attrs.size,
+                byteOffset: position.offset,
+                resumeFingerprint: position.fingerprint,
                 buckets: builder.finalize(),
                 codexState: nil,
                 seenAntigravitySteps: nil,
@@ -4443,7 +4485,7 @@ public actor TokenUsageEngine {
     ) -> Int {
         let path = dbURL.path
         guard let dbAttrs = fileMtimeAndSize(at: path) else {
-            cache.sqliteCaches.removeValue(forKey: cacheKey)
+            if cache.sqliteCaches[cacheKey] != nil { cache.sqliteCaches.removeValue(forKey: cacheKey) }
             return 0
         }
         let walAttrs = fileMtimeAndSize(at: path + "-wal")
@@ -5100,6 +5142,8 @@ public actor TokenUsageEngine {
 
         let homePath: String
         private var map: [Key: CachedUsageBucket] = [:]
+        private typealias Project = (id: String, name: String, display: String)
+        private var projectsByPath: [String: Project] = [:]
 
         init(homePath: String) {
             self.homePath = homePath
@@ -5125,7 +5169,7 @@ public actor TokenUsageEngine {
             cwd: String?,
             totals: TokenComponentTotals
         ) {
-            let proj = sanitizeProject(cwd: cwd, homePath: homePath)
+            let proj = project(for: cwd)
             let k = Key(date: date, client: client.rawValue, modelId: modelId, projectId: proj?.id)
             if var prev = map[k] {
                 prev.totals.add(totals)
@@ -5148,11 +5192,10 @@ public actor TokenUsageEngine {
             Array(map.values)
         }
 
-        private func sanitizeProject(cwd: String?, homePath: String) -> (id: String, name: String, display: String)? {
-            guard let raw = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                return nil
-            }
-            var clean = raw
+        private mutating func project(for cwd: String?) -> Project? {
+            guard let cwd else { return nil }
+            if let known = projectsByPath[cwd] { return known }
+            var clean = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
             while clean.count > 1 && clean.hasSuffix("/") {
                 clean.removeLast()
             }
@@ -5165,9 +5208,11 @@ public actor TokenUsageEngine {
             } else {
                 display = clean
             }
-            let lastComp = URL(fileURLWithPath: clean).lastPathComponent
+            let lastComp = URL(fileURLWithPath: clean, isDirectory: false).lastPathComponent
             let name = (display == "~" || lastComp.isEmpty || lastComp == "/") ? "~" : lastComp
-            return (display, name, display)
+            let result: Project = (display, name, display)
+            projectsByPath[cwd] = result
+            return result
         }
     }
 
@@ -5205,9 +5250,10 @@ public actor TokenUsageEngine {
 
     private func enumerateFiles(under root: URL, suffix: String? = nil, exactFileName: String? = nil) -> [URL] {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: root.path) else { return [] }
+        let resolvedRoot = root.resolvingSymlinksInPath()
+        guard fm.fileExists(atPath: resolvedRoot.path) else { return [] }
         guard let enumerator = fm.enumerator(
-            at: root,
+            at: resolvedRoot,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsPackageDescendants]
         ) else {
@@ -5242,7 +5288,7 @@ public actor TokenUsageEngine {
             if name == "." || name == ".." || name.hasPrefix(".") { continue }
             if ent.pointee.d_type == DT_DIR {
                 out.append(name)
-            } else if ent.pointee.d_type == DT_UNKNOWN {
+            } else if ent.pointee.d_type == DT_UNKNOWN || ent.pointee.d_type == DT_LNK {
                 var st = stat()
                 if stat(dirPath + "/" + name, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
                     out.append(name)
@@ -5265,7 +5311,7 @@ public actor TokenUsageEngine {
                 out.append((name, true))
             } else if ent.pointee.d_type == DT_REG {
                 out.append((name, false))
-            } else if ent.pointee.d_type == DT_UNKNOWN {
+            } else if ent.pointee.d_type == DT_UNKNOWN || ent.pointee.d_type == DT_LNK {
                 var st = stat()
                 if stat(dirPath + "/" + name, &st) == 0 {
                     let kind = st.st_mode & S_IFMT
@@ -5362,17 +5408,103 @@ public actor TokenUsageEngine {
         return buf
     }
 
-    private func readFileBytes(at url: URL, fromOffset offset: UInt64) -> Data? {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? fh.close() }
-        if offset > 0 {
-            do {
-                try fh.seek(toOffset: offset)
-            } catch {
-                return nil
-            }
+    private func logIsCurrent(
+        _ existing: CachedFileState?, at url: URL, attributes: (mtime: Double, size: UInt64), cacheDate: TimeInterval?
+    ) -> Bool {
+        guard let existing, existing.mtime == attributes.mtime, existing.size == attributes.size else { return false }
+        if let expected = existing.resumeFingerprint {
+            guard let file = try? FileHandle(forReadingFrom: url) else { return false }
+            defer { try? file.close() }
+            return logFingerprint(file, offset: existing.byteOffset) == expected
         }
-        return try? fh.readToEnd()
+        // Old v4 writers had no file identity. A file replaced after that checkpoint
+        // may still have the original size and mtime (for example, a restored log).
+        var info = stat()
+        guard let cacheDate, stat(url.path, &info) == 0 else { return false }
+        let changed = Double(info.st_ctimespec.tv_sec) + Double(info.st_ctimespec.tv_nsec) / 1_000_000_000
+        return changed <= cacheDate + 0.000_001
+    }
+
+    private typealias LogPosition = (offset: UInt64, fingerprint: String?)
+
+    private func canResumeLog(_ existing: CachedFileState?, at url: URL, size: UInt64) -> Bool {
+        guard let existing, size > existing.size, existing.byteOffset <= existing.size,
+              let expected = existing.resumeFingerprint, let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        return logFingerprint(file, offset: existing.byteOffset) == expected
+    }
+
+    /// Include the file identity and both ends of the consumed prefix. Only a digest
+    /// is persisted. A rotated file or a rewritten prefix starts a fresh accumulator.
+    private func logFingerprint(_ file: FileHandle, offset: UInt64) -> String? {
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_size >= 0, UInt64(info.st_size) >= offset else { return nil }
+        do {
+            var bytes = Data("\(info.st_dev):\(info.st_ino):\(offset):".utf8)
+            let length = Int(min(offset, 128))
+            if length > 0 {
+                for position in [UInt64(0), offset - UInt64(length)] {
+                    try file.seek(toOffset: position)
+                    guard let part = try file.read(upToCount: length), part.count == length else { return nil }
+                    bytes.append(part)
+                }
+            }
+            return Formatters.sha256Hex(bytes)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Read a stable byte range. Hold one block and the record that crosses its boundary.
+    /// A concurrent append belongs to the next scan. A truncated read never advances the offset.
+    private func forEachFileLine(
+        at url: URL, fromOffset start: UInt64, endOffset end: UInt64,
+        expectedPrefix: String? = nil, trackOffset: Bool = false, _ visit: (Data) -> Void
+    ) -> LogPosition? {
+        guard start <= end, let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        if let expectedPrefix, logFingerprint(file, offset: start) != expectedPrefix { return nil }
+        var pending = Data()
+        func emit(_ line: Data) {
+            let content = line.last == 13 ? line.dropLast() : line[...]
+            if !content.isEmpty { visit(content) }
+        }
+        do {
+            try file.seek(toOffset: start)
+            var remaining = end - start
+            while remaining > 0 {
+                let length = Int(min(remaining, 512 * 1024))
+                let read = try autoreleasepool { () throws -> Int in
+                    guard let block = try file.read(upToCount: length), !block.isEmpty else { return 0 }
+                    var cursor = block.startIndex
+                    while let newline = block[cursor...].firstIndex(of: 10) {
+                        if pending.isEmpty {
+                            emit(block[cursor..<newline])
+                        } else {
+                            pending.append(contentsOf: block[cursor..<newline])
+                            emit(pending)
+                            pending = Data()
+                        }
+                        cursor = block.index(after: newline)
+                    }
+                    pending.append(contentsOf: block[cursor...])
+                    return block.count
+                }
+                guard read > 0 else { return nil }
+                remaining -= UInt64(read)
+            }
+            var consumed = end
+            if !pending.isEmpty {
+                if (try? ScanCacheJSON.members(in: pending, bounds: 0..<pending.count)) != nil {
+                    emit(pending)
+                } else {
+                    consumed -= UInt64(pending.count)
+                }
+            }
+            return (consumed, trackOffset ? logFingerprint(file, offset: consumed) : nil)
+        } catch {
+            return nil
+        }
     }
 
     private func forEachJSONLine(in data: Data, _ body: (Data) -> Void) {

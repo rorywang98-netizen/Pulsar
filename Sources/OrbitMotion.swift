@@ -154,73 +154,21 @@ public struct OrbitAnimatedProgressBar: View {
 // MARK: - Live Status Pulse Indicator Dot
 
 public struct OrbitPulseDot: View {
-    @Environment(\.accessibilityReduceMotion) private var envReduceMotion
-
     public var color: Color
     public var size: CGFloat
     public var isActive: Bool
 
-    @State private var isPulsing = false
-
-    public init(
-        color: Color = Color(nsColor: .systemGreen),
-        size: CGFloat = 6,
-        isActive: Bool = true
-    ) {
+    public init(color: Color = Color(nsColor: .systemGreen), size: CGFloat = 6, isActive: Bool = true) {
         self.color = color
         self.size = size
         self.isActive = isActive
     }
 
-    private var shouldAnimate: Bool {
-        isActive && !envReduceMotion && !OrbitMotion.isReducedMotion
-    }
-
     public var body: some View {
-        ZStack {
-            if shouldAnimate {
-                Circle()
-                    .fill(color.opacity(isPulsing ? 0.0 : 0.45))
-                    .frame(width: size, height: size)
-                    .scaleEffect(isPulsing ? 2.15 : 1.0)
-            }
-
-            Circle()
-                .fill(color)
-                .frame(width: size, height: size)
-        }
-        .frame(width: size, height: size)
-        .onAppear {
-            syncAnimationState()
-        }
-        .onDisappear {
-            stopPulseImmediately()
-        }
-        .onChange(of: isActive) { _ in
-            syncAnimationState()
-        }
-        .onChange(of: envReduceMotion) { _ in
-            syncAnimationState()
-        }
-    }
-
-    private func syncAnimationState() {
-        if shouldAnimate {
-            stopPulseImmediately()
-            withAnimation(.easeOut(duration: 1.65).repeatForever(autoreverses: false)) {
-                isPulsing = true
-            }
-        } else {
-            stopPulseImmediately()
-        }
-    }
-
-    private func stopPulseImmediately() {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            isPulsing = false
-        }
+        Circle()
+            .fill(isActive ? color : color.opacity(0.65))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 

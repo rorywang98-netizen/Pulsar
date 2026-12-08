@@ -182,14 +182,14 @@ enum TokenAnalyticsStyle {
         weeks: [[TokenDailyPoint?]],
         minColumnGap: Int = 2
     ) -> String {
-        guard colIdx < weeks.count else { return "" }
-        let firstDateInCol = weeks[colIdx].compactMap({ $0?.date }).first ?? ""
-        let currentMonth = monthLabelCN(for: firstDateInCol)
+        guard weeks.indices.contains(colIdx) else { return "" }
+        let lastDateInCol = weeks[colIdx].compactMap({ $0?.date }).last ?? ""
+        let currentMonth = monthLabelCN(for: lastDateInCol)
         guard !currentMonth.isEmpty else { return "" }
 
         if colIdx == 0 {
             if minColumnGap >= 2 && weeks.count > 1 {
-                let nextDate = weeks[1].compactMap({ $0?.date }).first ?? ""
+                let nextDate = weeks[1].compactMap({ $0?.date }).last ?? ""
                 let nextMonth = monthLabelCN(for: nextDate)
                 if !nextMonth.isEmpty && nextMonth != currentMonth {
                     return ""
@@ -198,12 +198,12 @@ enum TokenAnalyticsStyle {
             return currentMonth
         }
 
-        let prevDate = weeks[colIdx - 1].compactMap({ $0?.date }).first ?? ""
+        let prevDate = weeks[colIdx - 1].compactMap({ $0?.date }).last ?? ""
         let prevMonth = monthLabelCN(for: prevDate)
         guard currentMonth != prevMonth else { return "" }
 
         if minColumnGap >= 2 && colIdx == weeks.count - 1 {
-            let prevPrevDate = colIdx >= 2 ? (weeks[colIdx - 2].compactMap({ $0?.date }).first ?? "") : ""
+            let prevPrevDate = colIdx >= 2 ? (weeks[colIdx - 2].compactMap({ $0?.date }).last ?? "") : ""
             let prevPrevMonth = monthLabelCN(for: prevPrevDate)
             if !prevPrevMonth.isEmpty && prevPrevMonth != prevMonth {
                 return ""
@@ -413,10 +413,11 @@ private struct TokenCompositionLegend: View {
     }
 }
 
-private struct ClientPillBadge: View {
+struct ClientPillBadge: View {
     let client: TokenClientID
     var useShortName: Bool = true
     var compact: Bool = false
+    var columnWidth: CGFloat? = nil
 
     var body: some View {
         let tint = TokenAnalyticsStyle.color(for: client)
@@ -432,6 +433,7 @@ private struct ClientPillBadge: View {
         }
         .padding(.horizontal, compact ? 5 : 6)
         .padding(.vertical, compact ? 1.5 : 2)
+        .frame(width: columnWidth, alignment: .leading)
         .background(tint.opacity(0.13))
         .clipShape(Capsule())
     }
@@ -1351,7 +1353,19 @@ public struct TokenUsagePopoverView: View {
     @Namespace private var trendMetricNamespace
     @Namespace private var breakdownTabNamespace
 
-    @State private var selectedClient: TokenClientID? = nil
+    @AppStorage(PulsarPrivacy.preferenceKey) private var masksAccountEmails = true
+    @State private var showKPIDetail = false
+    @State private var showSpeedDetail = false
+    @State private var showClientChoices = false
+
+    private var selectedClient: TokenClientID? {
+        get { store.tokenClientFilter }
+        nonmutating set { store.tokenClientFilter = newValue }
+    }
+
+    private func displayed(_ value: String) -> String {
+        PulsarPrivacy.text(value, masked: masksAccountEmails)
+    }
     @State private var trendMetric: TrendMetric = .tokens
     @State private var selectedHeatmapDate: String? = nil
     @State private var hoveredHeatmapDate: String? = nil
@@ -1410,14 +1424,7 @@ public struct TokenUsagePopoverView: View {
         )
     }
 
-    private var effectiveSpeed: LiveTokenSpeedSnapshot {
-        let live = store.liveTokenSpeed
-        if live.currentModel == nil && live.recentModels.isEmpty,
-           let fallback = store.tokenUsage?.speedSnapshot {
-            return fallback
-        }
-        return live
-    }
+    private var effectiveSpeed: LiveTokenSpeedSnapshot { store.effectiveLiveTokenSpeed }
 
     private var nestedSubtleSurface: Color {
         colorScheme == .dark
@@ -1470,7 +1477,7 @@ public struct TokenUsagePopoverView: View {
             let cardPad: CGFloat = compactDensity ? 8.5 : (isUltraNarrow ? 9.5 : 11.5)
             let cardSpacing: CGFloat = compactDensity ? 7 : (isUltraNarrow ? 8.5 : 10.5)
             let cardInnerWidth = max(180, availableWidth - contentPad * 2 - cardPad * 2)
-            let availableClients = store.tokenUsage?.summary(for: .allTime).byClient.map(\.client) ?? []
+            let availableClients = store.tokenUsage?.ranges[.allTime]?.byClient.map(\.client) ?? []
 
             ZStack(alignment: .bottom) {
                 VStack(spacing: 0) {
@@ -1485,11 +1492,11 @@ public struct TokenUsagePopoverView: View {
                     Divider().opacity(0.32)
 
                     if let snapshot = store.tokenUsage {
-                        let summary = snapshot.summary(for: dateSelection, clientFilter: selectedClient)
-                        let heatmapCells = snapshot.heatmap(days: 112, clientFilter: selectedClient)
+                        let summary = store.tokenUsageSummary(for: dateSelection, clientFilter: selectedClient) ?? .empty(range: .today)
+                        let heatmapCells = visibleCards.contains(.heatmap) ? store.tokenUsageHeatmap(clientFilter: selectedClient) : []
 
                         ScrollView(.vertical, showsIndicators: false) {
-                            VStack(alignment: .leading, spacing: cardSpacing) {
+                            LazyVStack(alignment: .leading, spacing: cardSpacing) {
                                 if visibleCards.isEmpty {
                                     emptyCardsNoticeCard(cardPad: cardPad)
                                         .transition(cardTransition)
@@ -1556,7 +1563,6 @@ public struct TokenUsagePopoverView: View {
             if store.tokenUsage == nil && !store.isScanningTokenUsage {
                 Task { await store.refreshTokenUsage() }
             }
-            Task { await store.refreshLiveTokenSpeed() }
         }
         .onDisappear {
             exportToastTask?.cancel()
@@ -1573,121 +1579,41 @@ public struct TokenUsagePopoverView: View {
         availableClients: [TokenClientID],
         dateSelection: TokenUsageDateSelection
     ) -> some View {
-        let isUltraNarrow = availableWidth < 370
-        let isSingleRowToolbar = availableWidth >= (dateSelection.isCustom ? 565 : 515)
-        let isCustomized = (cardConfig != .default) || store.hasCustomTokenClientOrder
-
-        return VStack(alignment: .leading, spacing: isUltraNarrow ? 6 : 7) {
-            if isSingleRowToolbar {
-                HStack(spacing: 7) {
-                    OrbitGlassContainer(spacing: 5) {
-                        HStack(spacing: 5) {
-                            presetRangeSegmentBar(
-                                dateSelection: dateSelection,
-                                expandEqually: false,
-                                ultraCompact: false
-                            )
-                            customDateButton(
-                                dateSelection: dateSelection,
-                                ultraCompact: false
-                            )
-                        }
-                    }
-
-                    if dateSelection.isCustom {
-                        resetToTodayMiniButton
-                    }
-
-                    Spacer(minLength: 4)
-
-                    toolbarActionCluster(
-                        isUltraNarrow: false,
-                        isCustomized: isCustomized,
-                        availableClients: availableClients
-                    )
+        let narrow = availableWidth < 390
+        let customized = cardConfig != .default || store.hasCustomTokenClientOrder
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                presetRangeSegmentBar(dateSelection: dateSelection, expandEqually: false, ultraCompact: narrow)
+                customDateButton(dateSelection: dateSelection, ultraCompact: narrow)
+                Spacer(minLength: 1)
+                Button {
+                    showClientChoices.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(selectedClient?.shortName ?? "全部客户端").lineLimit(1)
+                        Image(systemName: showClientChoices ? "chevron.up" : "chevron.down").font(.system(size: 8))
+                    }.font(.system(size: 10.5, weight: .medium))
                 }
-            } else {
-                // Row 1: Preset Ranges + Custom Date Pill
-                OrbitGlassContainer(spacing: 5) {
-                    HStack(spacing: isUltraNarrow ? 4.5 : 5.5) {
-                        presetRangeSegmentBar(
-                            dateSelection: dateSelection,
-                            expandEqually: true,
-                            ultraCompact: isUltraNarrow
-                        )
-                        .frame(maxWidth: .infinity)
-
-                        customDateButton(
-                            dateSelection: dateSelection,
-                            ultraCompact: availableWidth < 420
-                        )
-                    }
-                }
-
-                // Row 2: Active Date Context / Quick Return to Today + Tools (卡片 / 扫描 / …)
-                HStack(spacing: 6) {
-                    if dateSelection.isCustom {
-                        HStack(spacing: 4.5) {
-                            resetToTodayMiniButton
-                            if availableWidth >= 380, let bounds = dateSelection.customBounds,
-                               let days = TokenFormatters.inclusiveDayCount(startDate: bounds.startDate, endDate: bounds.endDate) {
-                                Text(days == 1 ? "单日统计" : "共 \(days) 天")
-                                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                                    .monospacedDigit()
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    } else if let snap = store.tokenUsage {
-                        let spanSummary = snap.summary(for: dateSelection, clientFilter: selectedClient)
-                        let spanCaption: String = {
-                            if !spanSummary.startDate.isEmpty {
-                                if spanSummary.startDate == spanSummary.endDate {
-                                    return "\(spanSummary.startDate) \(TokenAnalyticsStyle.weekdayShortCN(for: spanSummary.startDate))"
-                                }
-                                return "\(TokenAnalyticsStyle.shortMonthDay(spanSummary.startDate)) ~ \(TokenAnalyticsStyle.shortMonthDay(spanSummary.endDate))"
-                            }
-                            return "\(dateSelection.displayName) · \(store.relativeTimeAgoString(since: snap.lastScannedAt))更新"
-                        }()
-                        HStack(spacing: 4) {
-                            Image(systemName: "calendar.badge.clock")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundColor(.secondary)
-                            Text(spanCaption)
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.84)
-                        }
-                    } else {
-                        Text("今日默认视图")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    toolbarActionCluster(
-                        isUltraNarrow: isUltraNarrow,
-                        isCustomized: isCustomized,
-                        availableClients: availableClients
-                    )
-                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .help("选择客户端，拖动或右键调整顺序")
             }
-
-            // Client Filter Strip (Horizontal Mouse-Wheel Scroll + Drag Reorder + Right-Click Menu)
-            if !availableClients.isEmpty {
-                clientFilterChipsStrip(
-                    availableClients: availableClients,
-                    isUltraNarrow: isUltraNarrow
-                )
+            if showClientChoices && !availableClients.isEmpty {
+                clientFilterChipsStrip(availableClients: availableClients, isUltraNarrow: narrow)
+            }
+            HStack(spacing: 5) {
+                if dateSelection.isCustom { resetToTodayMiniButton }
+                if let summary = store.tokenUsageSummary(for: dateSelection, clientFilter: selectedClient), !summary.startDate.isEmpty {
+                    let text = summary.startDate == summary.endDate
+                        ? "\(summary.startDate) \(TokenAnalyticsStyle.weekdayShortCN(for: summary.startDate))"
+                        : "\(TokenAnalyticsStyle.shortMonthDay(summary.startDate)) – \(TokenAnalyticsStyle.shortMonthDay(summary.endDate))"
+                    Text(text).font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                toolbarActionCluster(isUltraNarrow: narrow, isCustomized: customized, availableClients: availableClients)
             }
         }
         .padding(.horizontal, contentPad)
-        .padding(.top, isUltraNarrow ? 6.5 : 8)
-        .padding(.bottom, isUltraNarrow ? 6 : 7.5)
+        .padding(.vertical, 4)
     }
 
     private func presetRangeSegmentBar(
@@ -2336,7 +2262,7 @@ public struct TokenUsagePopoverView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 LocalPrivacyBadge(
-                    text: availableWidth < 380 ? "纯本地 · 零联网" : "100% 本地只读 · 零 Claude 联网",
+                    text: "本机只读统计",
                     compact: availableWidth < 380
                 )
             }
@@ -2379,80 +2305,77 @@ public struct TokenUsagePopoverView: View {
         cardPad: CGFloat,
         compactDensity: Bool
     ) -> some View {
-        let isSingleCol = availableWidth < 430
-        let gridGap: CGFloat = compactDensity ? 6.5 : (availableWidth < 500 ? 8 : 9.5)
-
-        return Group {
-            if isSingleCol {
-                VStack(spacing: gridGap) {
-                    kpiTokensCard(
-                        summary: summary,
-                        dateSelection: dateSelection,
-                        availableWidth: availableWidth,
-                        cardPad: cardPad,
-                        compactDensity: compactDensity,
-                        singleColumn: true
-                    )
-                    kpiCostCard(
-                        summary: summary,
-                        availableWidth: availableWidth,
-                        cardPad: cardPad,
-                        compactDensity: compactDensity,
-                        singleColumn: true
-                    )
-                    kpiCacheCard(
-                        summary: summary,
-                        availableWidth: availableWidth,
-                        cardPad: cardPad,
-                        compactDensity: compactDensity,
-                        singleColumn: true
-                    )
-                    kpiMessagesCard(
-                        summary: summary,
-                        availableWidth: availableWidth,
-                        cardPad: cardPad,
-                        compactDensity: compactDensity,
-                        singleColumn: true
-                    )
-                }
-            } else {
-                Grid(horizontalSpacing: gridGap, verticalSpacing: gridGap) {
-                    GridRow {
-                        kpiTokensCard(
-                            summary: summary,
-                            dateSelection: dateSelection,
-                            availableWidth: availableWidth,
-                            cardPad: cardPad,
-                            compactDensity: compactDensity,
-                            singleColumn: false
-                        )
-                        kpiCostCard(
-                            summary: summary,
-                            availableWidth: availableWidth,
-                            cardPad: cardPad,
-                            compactDensity: compactDensity,
-                            singleColumn: false
-                        )
+        let totals = summary.totals
+        let items = [
+            ("Token 总量", TokenFormatters.compactTokens(totals.totalTokens), "\(TokenFormatters.exactTokens(totals.totalTokens)) tokens"),
+            ("API 估值", TokenFormatters.usd(totals.estimatedCostUSD), "按公开价格估算"),
+            ("缓存命中", totals.totalInputTokens > 0 ? TokenFormatters.percent(totals.cacheHitRate) : "—", "缓存读取量除以全部输入量（含缓存写入）；无输入时暂无比例"),
+            ("消息", TokenAnalyticsStyle.compactCount(totals.messageCount), "\(totals.messageCount) 条消息")
+        ]
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                ForEach(items.indices, id: \.self) { index in
+                    if index > 0 { Divider().frame(height: 23) }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(items[index].0).font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text(items[index].1).font(.system(size: availableWidth < 370 ? 14 : 16, weight: .semibold))
+                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
                     }
-                    GridRow {
-                        kpiCacheCard(
-                            summary: summary,
-                            availableWidth: availableWidth,
-                            cardPad: cardPad,
-                            compactDensity: compactDensity,
-                            singleColumn: false
-                        )
-                        kpiMessagesCard(
-                            summary: summary,
-                            availableWidth: availableWidth,
-                            cardPad: cardPad,
-                            compactDensity: compactDensity,
-                            singleColumn: false
-                        )
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).help(items[index].2)
                 }
             }
+            TokenCompositionBar(totals: totals, height: 4)
+            HStack(alignment: .top, spacing: 4) {
+                let parts = [
+                    ("未缓存输入", totals.uncachedInputTokens, TokenAnalyticsStyle.uncachedInputColor),
+                    ("输出", totals.outputTokens, TokenAnalyticsStyle.outputColor),
+                    ("缓存读", totals.cacheReadTokens, TokenAnalyticsStyle.cacheReadColor),
+                    ("缓存写", totals.cacheWriteTokens, TokenAnalyticsStyle.cacheWriteColor)
+                ]
+                ForEach(parts.indices, id: \.self) { index in
+                    let part = parts[index]
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 3) {
+                            Circle().fill(part.2).frame(width: 5, height: 5)
+                            Text(part.0).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Text(TokenFormatters.compactTokens(part.1))
+                            .font(.system(size: 10.5, weight: .medium)).monospacedDigit().lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help("\(part.0) · \(TokenFormatters.exactTokens(part.1)) tokens" + (index == 0 ? "。旧归档只有总数时，未拆分余量计入本项。" : ""))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(part.0)，\(part.1) tokens")
+                }
+                Button { showKPIDetail.toggle() } label: {
+                    Image(systemName: showKPIDetail ? "chevron.up" : "ellipsis").frame(width: 17, height: 20)
+                }
+                .buttonStyle(.plain).accessibilityLabel("核心指标明细").help("精确用量、每日估值与消息明细")
+            }
+            if showKPIDetail {
+                if selectedClient == nil, let days = store.tokenUsage?.allDays {
+                    let recorded = days.filter { $0.date >= summary.startDate && $0.date <= summary.endDate && $0.activeTimeMs > 0 }
+                    if !recorded.isEmpty {
+                        let seconds = recorded.reduce(0.0) { $0 + Double($1.activeTimeMs) / 1000 }
+                        let duration = Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+                        HStack {
+                            Text("已归档活跃时长")
+                            Spacer()
+                            Text("\(duration) · \(recorded.count) 天有记录").monospacedDigit()
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                        .help("仅合计所选日期中提供活跃时长的日归档。该字段没有按客户端拆分。")
+                    }
+                }
+                kpiTokensCard(summary: summary, dateSelection: dateSelection, availableWidth: availableWidth, cardPad: cardPad, compactDensity: compactDensity, singleColumn: true)
+                kpiCostCard(summary: summary, availableWidth: availableWidth, cardPad: cardPad, compactDensity: compactDensity, singleColumn: true)
+                kpiCacheCard(summary: summary, availableWidth: availableWidth, cardPad: cardPad, compactDensity: compactDensity, singleColumn: true)
+                kpiMessagesCard(summary: summary, availableWidth: availableWidth, cardPad: cardPad, compactDensity: compactDensity, singleColumn: true)
+            }
         }
+        .padding(.horizontal, 9).padding(.vertical, compactDensity ? 5 : 7)
+        .background(RoundedRectangle(cornerRadius: 9).fill(colorScheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.40)))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.secondary.opacity(0.19), lineWidth: 0.6))
     }
 
     private func kpiHeroFontSize(availableWidth: CGFloat, compactDensity: Bool, singleColumn: Bool) -> CGFloat {
@@ -2681,7 +2604,7 @@ public struct TokenUsagePopoverView: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
-                            Text(TokenFormatters.percent(hitRate))
+                            Text(totals.totalInputTokens > 0 ? TokenFormatters.percent(hitRate) : "—")
                                 .font(.system(size: heroSize, weight: .bold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundColor(TokenAnalyticsStyle.cacheReadColor)
@@ -2729,7 +2652,7 @@ public struct TokenUsagePopoverView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
 
-                    Text(TokenFormatters.percent(hitRate))
+                    Text(totals.totalInputTokens > 0 ? TokenFormatters.percent(hitRate) : "—")
                         .font(.system(size: heroSize, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(TokenAnalyticsStyle.cacheReadColor)
@@ -2901,7 +2824,7 @@ public struct TokenUsagePopoverView: View {
             Circle()
                 .fill(color)
                 .frame(width: 5.5, height: 5.5)
-            Text(name)
+            Text(displayed(name))
                 .font(.system(size: 9.5))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
@@ -2925,264 +2848,37 @@ public struct TokenUsagePopoverView: View {
         cardPad: CGFloat,
         compactDensity: Bool
     ) -> some View {
-        let isStacked = availableWidth < 480
-        let filteredRecent: [ModelSpeedStat] = {
-            if let filter = selectedClient {
-                return Array(speed.recentModels.filter { $0.client == filter }.prefix(6))
+        let recent = speed.recentModels.filter { selectedClient == nil || $0.client == selectedClient }
+        let active = speed.currentModel.flatMap { selectedClient == nil || $0.client == selectedClient ? $0 : nil }
+        let generating = speed.isGenerating && active != nil
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Label("实时与近期模型速度", systemImage: "waveform.path.ecg").font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 2)
+                Circle().fill(generating ? PulsarPalette.fiveHour : Color.secondary).frame(width: 5, height: 5)
+                Text(generating ? TokenFormatters.tokensPerSec(active?.latestOutputTokPerSec ?? 0) : "待机")
+                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                Button { showSpeedDetail.toggle() } label: {
+                    Image(systemName: showSpeedDetail ? "chevron.up" : "ellipsis").frame(width: 18, height: 16)
+                }
+                .buttonStyle(.plain).help("活跃模型、60 秒输出和总吞吐").accessibilityLabel("速度明细")
             }
-            return Array(speed.recentModels.prefix(6))
-        }()
-
-        let activeModel: ModelSpeedStat? = {
-            if let filter = selectedClient {
-                if let cur = speed.currentModel, cur.client == filter {
-                    return cur
-                }
-                return filteredRecent.first
+            HStack {
+                Text("近 7 天 · 全端 60 秒 \(TokenFormatters.tokensPerSec(speed.rollingOutputTokPerSec60s))")
+                Spacer(minLength: 4)
+                Text("输出速度 · tok/s")
             }
-            return speed.currentModel ?? filteredRecent.first
-        }()
-
-        let isDisplayedModelGenerating: Bool = {
-            guard speed.isGenerating, let cur = speed.currentModel, let shown = activeModel else {
-                return false
-            }
-            return cur.id == shown.id
-        }()
-
-        let maxAvgSpeed = max(filteredRecent.map(\.averageOutputTokPerSec).max() ?? 0.0, 1.0)
-        let statusColor: Color = isDisplayedModelGenerating
-            ? Color(nsColor: .systemGreen)
-            : (activeModel != nil ? Color.accentColor : Color.secondary.opacity(0.6))
-        let statusText: String = isDisplayedModelGenerating
-            ? "生成中"
-            : (activeModel != nil ? "最近活跃" : "待机")
-        let nameColWidth: CGFloat = min(204, max(145, cardInnerWidth * 0.37))
-
-        return glassContentCard(
-            padding: cardPad,
-            isHighlighted: isDisplayedModelGenerating,
-            highlightColor: Color(nsColor: .systemGreen)
-        ) {
-            VStack(alignment: .leading, spacing: compactDensity ? 7.5 : 9.5) {
-                // Header
-                HStack(spacing: 6) {
-                    Label(availableWidth < 385 ? "实时模型速度" : "实时与近期模型速度", systemImage: "bolt.horizontal.circle.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        .lineLimit(1)
-
-                    HStack(spacing: 4) {
-                        OrbitPulseDot(color: statusColor, size: 6, isActive: isDisplayedModelGenerating)
-                        Text(statusText)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(isDisplayedModelGenerating ? Color(nsColor: .systemGreen) : .secondary)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(statusColor.opacity(0.12))
-                    .clipShape(Capsule())
-                    .fixedSize(horizontal: true, vertical: false)
-
-                    Spacer(minLength: 4)
-
-                    if let filter = selectedClient {
-                        Text("仅看 \(filter.shortName)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.accentColor)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else {
-                        Text(availableWidth < 440 ? "4s 本地采样" : "每 4 秒本地只读采样")
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-
-                // Upper Zone: Current Model Live Speed + 60s Rolling Merged Throughput
-                Group {
-                    if isStacked {
-                        VStack(alignment: .leading, spacing: 7.5) {
-                            activeModelSpeedBlock(
-                                activeModel: activeModel,
-                                isGenerating: isDisplayedModelGenerating,
-                                availableWidth: availableWidth,
-                                narrow: true
-                            )
-                            Divider().opacity(0.38)
-                            rollingThroughputBlock(speed: speed, horizontalRow: true)
-                        }
-                    } else {
-                        HStack(alignment: .center, spacing: 10) {
-                            activeModelSpeedBlock(
-                                activeModel: activeModel,
-                                isGenerating: isDisplayedModelGenerating,
-                                availableWidth: availableWidth,
-                                narrow: false
-                            )
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.09))
-                                .frame(width: 0.75, height: 50)
-                            rollingThroughputBlock(speed: speed, horizontalRow: false)
-                                .frame(width: availableWidth < 560 ? 140 : 156, alignment: .leading)
-                        }
-                    }
-                }
-                .padding(.horizontal, 9.5)
-                .padding(.vertical, compactDensity ? 7 : 8.5)
-                .background(nestedSubtleSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        .strokeBorder(nestedSubtleBorder, lineWidth: 0.6)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-
-                // Lower Zone: Recent Active Models Speed Comparison Bars (Top 6)
-                if !filteredRecent.isEmpty {
-                    VStack(alignment: .leading, spacing: compactDensity ? 4 : 5) {
-                        HStack {
-                            Text("近期活跃模型均速对比（Top \(filteredRecent.count)）")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text("基准峰值 \(TokenFormatters.tokensPerSec(maxAvgSpeed))")
-                                .font(.system(size: 9.5, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .orbitNumericTransition()
-                        }
-
-                        VStack(spacing: compactDensity ? 2 : 3) {
-                            ForEach(filteredRecent) { stat in
-                                let tint = TokenAnalyticsStyle.color(for: stat.client)
-                                let fraction = min(1.0, max(0.0, stat.averageOutputTokPerSec / maxAvgSpeed))
-                                let isRowGenerating = speed.isGenerating && speed.currentModel?.id == stat.id
-                                let tooltip = "\(stat.modelId) (\(stat.client.displayName))\n均速 \(TokenFormatters.tokensPerSec(stat.averageOutputTokPerSec)) · 最新 \(TokenFormatters.tokensPerSec(stat.latestOutputTokPerSec)) · 峰值 \(TokenFormatters.tokensPerSec(stat.peakOutputTokPerSec))\n末轮 \(TokenFormatters.compactTokens(stat.lastOutputTokens)) tok / \(TokenAnalyticsStyle.shortDuration(stat.lastDurationSec)) · 共 \(stat.sampleCount) 轮样本"
-
-                                if isStacked {
-                                    VStack(alignment: .leading, spacing: 3.5) {
-                                        HStack(alignment: .center, spacing: 5) {
-                                            ClientPillBadge(client: stat.client, useShortName: true, compact: true)
-                                                .layoutPriority(1)
-
-                                            Text(stat.modelId)
-                                                .font(.system(size: 10.5, weight: isRowGenerating ? .bold : .semibold))
-                                                .foregroundColor(.primary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-
-                                            if isRowGenerating {
-                                                OrbitPulseDot(color: Color(nsColor: .systemGreen), size: 5.5, isActive: true)
-                                                    .layoutPriority(1)
-                                            }
-
-                                            Spacer(minLength: 4)
-
-                                            Text(TokenFormatters.tokensPerSec(stat.averageOutputTokPerSec))
-                                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundColor(isRowGenerating ? Color(nsColor: .systemGreen) : .primary)
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .orbitNumericTransition()
-
-                                            Text("\(stat.sampleCount)轮")
-                                                .font(.system(size: 9.5, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                        }
-
-                                        HStack(alignment: .center, spacing: 6) {
-                                            OrbitAnimatedProgressBar(
-                                                fraction: fraction,
-                                                tint: isRowGenerating ? Color(nsColor: .systemGreen) : tint,
-                                                trackColor: Color.primary.opacity(0.08),
-                                                height: 5,
-                                                minFillWidth: 4
-                                            )
-                                            .frame(maxWidth: .infinity)
-
-                                            Text("最新 \(TokenFormatters.tokensPerSec(stat.latestOutputTokPerSec))")
-                                                .font(.system(size: 9, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .orbitNumericTransition()
-                                        }
-                                    }
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, compactDensity ? 3.5 : 4.5)
-                                    .orbitHoverHighlight(cornerRadius: 7)
-                                    .help(tooltip)
-                                } else {
-                                    HStack(alignment: .center, spacing: 7) {
-                                        HStack(spacing: 5) {
-                                            ClientPillBadge(client: stat.client, useShortName: true, compact: availableWidth < 560)
-                                                .layoutPriority(1)
-
-                                            Text(stat.modelId)
-                                                .font(.system(size: 11, weight: isRowGenerating ? .bold : .medium))
-                                                .foregroundColor(.primary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-
-                                            if isRowGenerating {
-                                                OrbitPulseDot(color: Color(nsColor: .systemGreen), size: 5.5, isActive: true)
-                                                    .layoutPriority(1)
-                                            }
-                                        }
-                                        .frame(width: nameColWidth, alignment: .leading)
-
-                                        OrbitAnimatedProgressBar(
-                                            fraction: fraction,
-                                            tint: isRowGenerating ? Color(nsColor: .systemGreen) : tint,
-                                            trackColor: Color.primary.opacity(0.08),
-                                            height: 6,
-                                            minFillWidth: 4
-                                        )
-                                        .frame(maxWidth: .infinity)
-
-                                        VStack(alignment: .trailing, spacing: 1) {
-                                            Text(TokenFormatters.tokensPerSec(stat.averageOutputTokPerSec))
-                                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundColor(isRowGenerating ? Color(nsColor: .systemGreen) : .primary)
-                                                .lineLimit(1)
-                                                .orbitNumericTransition()
-                                            Text("最新 \(TokenFormatters.tokensPerSec(stat.latestOutputTokPerSec))")
-                                                .font(.system(size: 9, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                                .orbitNumericTransition()
-                                        }
-                                        .frame(width: availableWidth < 560 ? 74 : 84, alignment: .trailing)
-
-                                        Text(availableWidth < 560 ? "\(stat.sampleCount)轮" : "\(stat.sampleCount) 轮")
-                                            .font(.system(size: 9.5, design: .rounded))
-                                            .monospacedDigit()
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                            .frame(width: availableWidth < 560 ? 34 : 40, alignment: .trailing)
-                                    }
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, compactDensity ? 4 : 5)
-                                    .orbitHoverHighlight(cornerRadius: 7)
-                                    .help(tooltip)
-                                }
-                            }
-                        }
-                    }
-                }
+            .font(.system(size: 9.5)).monospacedDigit().foregroundStyle(.secondary)
+            .help("均速为各轮输出量合计除以有效时长合计，最新为最近一轮。60 秒速度汇总所有客户端在窗口内的输出。")
+            TokenModelSpeedTable(rows: Array(recent.prefix(6)), masksEmails: masksAccountEmails).equatable()
+            if showSpeedDetail {
+                Divider()
+                activeModelSpeedBlock(activeModel: active ?? recent.first, isGenerating: generating,
+                                      availableWidth: availableWidth, narrow: availableWidth < 480)
+                rollingThroughputBlock(speed: speed, horizontalRow: true)
             }
         }
+        .padding(.horizontal, compactDensity ? 2 : 4).padding(.vertical, 4)
     }
 
     @ViewBuilder
@@ -3200,12 +2896,12 @@ public struct TokenUsagePopoverView: View {
                     ClientPillBadge(client: cur.client, useShortName: true, compact: narrow)
                         .layoutPriority(1)
 
-                    Text(cur.modelId)
+                    Text(displayed(cur.modelId))
                         .font(.system(size: narrow ? 11 : 11.5, weight: .bold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help("\(cur.modelId) (\(cur.client.displayName))")
+                        .help("\(displayed(cur.modelId)) (\(cur.client.displayName))")
 
                     Spacer(minLength: 2)
 
@@ -4389,12 +4085,12 @@ public struct TokenUsagePopoverView: View {
                                     .foregroundColor(idx < 3 ? .accentColor : .secondary)
                                     .frame(width: 15, alignment: .center)
 
-                                Text(item.modelId)
+                                Text(displayed(item.modelId))
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(.primary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                    .help("\(item.modelId) · provider: \(item.providerId)")
+                                    .help(displayed("\(item.modelId) · provider: \(item.providerId)"))
 
                                 Spacer(minLength: 4)
 
@@ -4473,12 +4169,12 @@ public struct TokenUsagePopoverView: View {
 
                             VStack(alignment: .leading, spacing: compactDensity ? 3 : 3.5) {
                                 HStack(spacing: 5) {
-                                    Text(item.modelId)
+                                    Text(displayed(item.modelId))
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundColor(.primary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                        .help("\(item.modelId) · provider: \(item.providerId)")
+                                        .help(displayed("\(item.modelId) · provider: \(item.providerId)"))
 
                                     ClientPillBadge(client: item.client, useShortName: true, compact: !isWide)
                                         .layoutPriority(1)
@@ -4647,7 +4343,7 @@ public struct TokenUsagePopoverView: View {
                                     .foregroundColor(idx < 3 ? .accentColor : .secondary)
                                     .frame(width: 15, alignment: .center)
 
-                                Text(item.projectName)
+                                Text(displayed(item.projectName))
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(.primary)
                                     .lineLimit(1)
@@ -4686,12 +4382,12 @@ public struct TokenUsagePopoverView: View {
                                 }
                                 .layoutPriority(1)
 
-                                Text(item.pathDisplay)
+                                Text(displayed(item.pathDisplay))
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                    .help(item.pathDisplay)
+                                    .help(displayed(item.pathDisplay))
 
                                 Spacer(minLength: 4)
 
@@ -4719,7 +4415,7 @@ public struct TokenUsagePopoverView: View {
 
                             VStack(alignment: .leading, spacing: 2.5) {
                                 HStack(spacing: 5) {
-                                    Text(item.projectName)
+                                    Text(displayed(item.projectName))
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundColor(.primary)
                                         .lineLimit(1)
@@ -4740,12 +4436,12 @@ public struct TokenUsagePopoverView: View {
                                 }
 
                                 HStack(spacing: 5) {
-                                    Text(item.pathDisplay)
+                                    Text(displayed(item.pathDisplay))
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundColor(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                        .help(item.pathDisplay)
+                                        .help(displayed(item.pathDisplay))
 
                                     if !showLastActiveCol && !item.lastActiveDate.isEmpty {
                                         Text("· \(TokenAnalyticsStyle.shortMonthDay(item.lastActiveDate))")
@@ -4854,14 +4550,14 @@ public struct TokenUsagePopoverView: View {
 
     private func unifiedFooterBar(availableWidth: CGFloat, contentPad: CGFloat) -> some View {
         let privacyText: String = {
-            if availableWidth < 395 { return "纯本地 · 零联网" }
+            if availableWidth < 395 { return "本机统计" }
             if availableWidth < 500 { return "本地只读 · 零 Claude 联网" }
             return "100% 本地只读日志 · 零 Claude 联网"
         }()
 
         return HStack(spacing: 6) {
             LocalPrivacyBadge(text: privacyText, compact: true)
-                .help("100% 纯本地只读解析本机客户端落盘日志，绝不联网请求 Claude 或拉起子进程")
+                .help("在本机只读解析已落盘的客户端日志。")
 
             Spacer(minLength: 4)
 
@@ -4891,9 +4587,8 @@ public struct TokenUsagePopoverView: View {
     // MARK: - Local JSON Export Action & Toast
 
     private func exportCurrentReportAsJSON() {
-        guard let snapshot = store.tokenUsage else { return }
         let selection = store.tokenUsageDateSelection
-        let summary = snapshot.summary(for: selection, clientFilter: selectedClient)
+        guard let summary = store.tokenUsageSummary(for: selection, clientFilter: selectedClient) else { return }
         let speed = effectiveSpeed
 
         let report = ExportedTokenUsageReport(
@@ -4969,7 +4664,7 @@ public struct TokenUsagePopoverView: View {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(isError ? Color(nsColor: .systemOrange) : Color(nsColor: .systemGreen))
-            Text(message)
+            Text(displayed(message))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(glassPrimaryInk)
                 .lineLimit(1)

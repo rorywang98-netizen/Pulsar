@@ -17,6 +17,7 @@ enum CLIRunner {
           RoryOrbit                                       启动菜单栏应用（默认）
           RoryOrbit --version                             显示版本号并退出
           RoryOrbit --help                                显示此帮助信息并退出
+          RoryOrbit --save-codex-sidebar                  保存当前账号的本机 Codex 分区，供下次切回时恢复
           RoryOrbit --migrate-legacy                      执行一次性历史账号与密钥迁移（输出 JSON 统计，零密钥）
           RoryOrbit --smoke-quota                         对已配置服务执行只读配额自检并打印脱敏摘要表
           RoryOrbit --export-accountpool-json [选项]      导出 AccountPool 兼容 JSON（零密钥，Claude 仅限本地被动归档）
@@ -218,6 +219,10 @@ enum CLIRunner {
         }
 
         let rule = String(repeating: "-", count: 94)
+        let masked = PulsarPrivacy.isEnabled
+        func printDetail(_ line: String) {
+            print(PulsarPrivacy.text(line, masked: masked))
+        }
         print("RoryOrbit \(AppStore.appVersion) — Quota Smoke Summary (sanitized, zero secrets)")
         print(rule)
         print(
@@ -234,7 +239,7 @@ enum CLIRunner {
 
         for provider in providers {
             guard let row = rowsByProvider[provider] else { continue }
-            print(
+            printDetail(
                 pad(row.provider.displayName, 13)
                     + pad("\(row.accountCount)", 6)
                     + pad("\(row.liveCount)", 5)
@@ -262,15 +267,16 @@ enum CLIRunner {
             for item in row.details {
                 let acct = item.account
                 let snap = item.snapshot
-                let identity = !acct.email.isEmpty ? acct.email : acct.displayName
+                let identity = acct.email.isEmpty ? acct.displayName : (masked ? "***" : acct.email)
+                let accountSuffix = masked && provider.supportsMultiAccount ? " · \(PulsarPrivacy.accountCode(acct))" : ""
                 let liveTag = acct.isActiveLive ? " [LIVE]" : ""
                 let planName = (snap.plan ?? acct.plan)?.displayName ?? "-"
                 let statusStr = Self.statusKindString(snap.status)
                 let srcStr = snap.sourceLabel.isEmpty ? "-" : snap.sourceLabel
-                print("  - \(identity)\(liveTag) | plan=\(planName) | status=\(statusStr) | source=\(srcStr)")
+                printDetail("  - \(identity)\(accountSuffix)\(liveTag) | plan=\(planName) | status=\(statusStr) | source=\(srcStr)")
 
                 if let msg = snap.status.message, !msg.isEmpty {
-                    print("      message: \(msg)")
+                    printDetail("      message: \(msg)")
                 }
 
                 if snap.windows.isEmpty {
@@ -295,7 +301,7 @@ enum CLIRunner {
                         } else {
                             detailPart = ""
                         }
-                        print("    \(primaryMark) [\(win.id)] \(win.label): \(win.remainingPercent)% rem\(durPart)\(resetPart)\(detailPart)")
+                        printDetail("    \(primaryMark) [\(win.id)] \(win.label): \(win.remainingPercent)% rem\(durPart)\(resetPart)\(detailPart)")
                     }
                 }
 
@@ -312,11 +318,11 @@ enum CLIRunner {
                     if let detail = balance.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
                         balParts.append("detail=\(detail)")
                     }
-                    print("      balance: \(balParts.joined(separator: " | "))")
+                    printDetail("      balance: \(balParts.joined(separator: " | "))")
                 }
 
                 if let pace = snap.paceNote?.trimmingCharacters(in: .whitespacesAndNewlines), !pace.isEmpty {
-                    print("      pace: \(pace)")
+                    printDetail("      pace: \(pace)")
                 }
             }
         }
@@ -431,7 +437,7 @@ enum CLIRunner {
     static func runSmokeUsage() async -> Int32 {
         let snapshot = await TokenUsageEngine.shared.scanAndExportArchive(forceFullRescan: false)
         let report = TokenUsageEngine.formatSmokeReport(snapshot)
-        print(report)
+        print(PulsarPrivacy.text(report, masked: PulsarPrivacy.isEnabled))
         fflush(stdout)
         return 0
     }
@@ -460,6 +466,18 @@ enum CLIRunner {
             printUsage()
             fflush(stdout)
             Darwin.exit(0)
+
+        case "--save-codex-sidebar":
+            do {
+                let home = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
+                    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+                _ = try CodexSidebarLayout.saveCurrent(home: home)
+                print("已保存当前账号的本机 Codex 侧栏。")
+                Darwin.exit(0)
+            } catch {
+                fputs("保存侧栏失败：\(error.localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
 
         case "--migrate-legacy":
             let code = runMigrateLegacy()
@@ -506,7 +524,7 @@ enum CLIRunner {
 // MARK: - GUI Menu Bar AppDelegate
 
 @MainActor
-final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
+final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private enum StatusItemIconKey: Equatable {
         case hidden
         case provider(ProviderID)
@@ -525,6 +543,7 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var storeCancellable: AnyCancellable?
     private var popoverSizeCancellable: AnyCancellable?
+    private var tooltipSpeedTask: Task<Void, Never>?
     private var quickMenu: NSMenu!
     private var lastStatusItemSnapshot: StatusItemSnapshot?
 
@@ -544,20 +563,7 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
         pop.animates = true
         pop.appearance = nil
         pop.contentSize = clampedPopoverSize(from: appStore.registry.settings)
-        let hostingController = NSHostingController(
-            rootView: MenuBarView(
-                store: appStore,
-                onOpenSettings: { [weak self] in
-                    self?.openSettingsWindow()
-                },
-                onQuit: {
-                    NSApp.terminate(nil)
-                }
-            )
-        )
-        hostingController.view.wantsLayer = true
-        hostingController.view.layer?.backgroundColor = NSColor.clear.cgColor
-        pop.contentViewController = hostingController
+        pop.delegate = self
         self.popover = pop
 
         // Configure right-click quick menu
@@ -571,10 +577,19 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(handleStatusBarClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.imagePosition = .imageLeading
+            button.addTrackingArea(NSTrackingArea(
+                rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited],
+                owner: self, userInfo: nil
+            ))
         }
 
         // Observe AppStore changes via Combine to keep status bar summary synced
+        let privacyChanges = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .map { _ in PulsarPrivacy.isEnabled }
+            .removeDuplicates()
+            .map { _ in () }
         self.storeCancellable = appStore.objectWillChange
+            .merge(with: appStore.menuBarClockTick, privacyChanges)
             .debounce(for: .milliseconds(60), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 self?.updateStatusItem()
@@ -802,7 +817,34 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
         togglePopover(sender)
     }
 
+    @objc(mouseEntered:) private func statusItemMouseEntered(_ event: NSEvent) {
+        updateStatusItem()
+        guard !store.needsLiveTokenSpeed else { return }
+        tooltipSpeedTask?.cancel()
+        tooltipSpeedTask = Task(priority: .utility) { [weak self] in
+            // A brief pass across the status bar should not wake the local log sampler.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let store = self?.store,
+                  !store.isScanningTokenUsage, !store.needsLiveTokenSpeed else { return }
+            await store.refreshLiveTokenSpeed(onlyPublishIfChanged: true)
+        }
+    }
+
+    @objc(mouseExited:) private func statusItemMouseExited(_ event: NSEvent) {
+        tooltipSpeedTask?.cancel()
+        tooltipSpeedTask = nil
+    }
+
     private func showPopover(from button: NSStatusBarButton, triggerStaleRefresh: Bool = true) {
+        if popover.contentViewController == nil {
+            let controller = NSHostingController(rootView: MenuBarView(
+                store: store,
+                onOpenSettings: { [weak self] in self?.openSettingsWindow() }
+            ))
+            controller.view.wantsLayer = true
+            controller.view.layer?.backgroundColor = NSColor.clear.cgColor
+            popover.contentViewController = controller
+        }
         syncPopoverContentSize(clampedPopoverSize(from: store.registry.settings))
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -819,6 +861,20 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        store.setPopoverVisible(true)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        store.setPopoverVisible(false)
+        popover.contentViewController = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        settingsWindow = nil
     }
 
     private func togglePopover(_ sender: NSStatusBarButton) {
@@ -849,6 +905,7 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate {
         window.title = "Pulsar · 偏好设置"
         window.minSize = NSSize(width: 540, height: 520)
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.contentViewController = NSHostingController(
             rootView: SettingsView(store: store)
         )

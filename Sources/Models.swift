@@ -2264,6 +2264,29 @@ public struct CodexAuthIdentity: Equatable, Sendable {
 // MARK: - Formatters & Cryptographic/Parsing Utilities
 
 public enum Formatters {
+    // ISO8601DateFormatter keeps mutable ICU state. Configure once and serialize access
+    // so background archive encoding and simultaneous provider reads share the same formats.
+    private static let timestampLock = NSLock()
+    private static let utcMilliseconds = makeUTCFormatter(fractional: true)
+    private static let utcWholeSeconds = makeUTCFormatter(fractional: false)
+
+    private static func makeUTCFormatter(fractional: Bool) -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = fractional
+            ? [.withInternetDateTime, .withFractionalSeconds]
+            : [.withInternetDateTime]
+        return formatter
+    }
+
+    private static let resetLabelLock = NSLock()
+    private static let resetLabelFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
     /// Formats a future reset date as a concise Chinese relative countdown (e.g. "2小时15分后重置", "3天4小时后重置").
     public static func relativeResetString(to date: Date?, now: Date = Date()) -> String {
         guard let date else { return "" }
@@ -2290,11 +2313,12 @@ public enum Formatters {
 
     public static func absoluteResetString(_ date: Date?, timeZone: TimeZone = .current) -> String {
         guard let date else { return "" }
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "zh_CN")
-        df.timeZone = timeZone
-        df.dateFormat = "MM-dd HH:mm"
-        return "\(df.string(from: date)) 重置"
+        return resetLabelLock.withLock {
+            if resetLabelFormatter.timeZone != timeZone {
+                resetLabelFormatter.timeZone = timeZone
+            }
+            return "\(resetLabelFormatter.string(from: date)) 重置"
+        }
     }
 
     public static func resetDisplayString(_ date: Date?, relative: Bool, now: Date = Date()) -> String {
@@ -2411,19 +2435,9 @@ public enum Formatters {
         // Normalize >3 fractional digits (e.g. microseconds/nanoseconds from Go/Rust) down to milliseconds for ISO8601DateFormatter.
         let normalized = normalizeFractionalSeconds(trimmed)
 
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: normalized) {
-            return date
+        return timestampLock.withLock {
+            utcMilliseconds.date(from: normalized) ?? utcWholeSeconds.date(from: trimmed)
         }
-
-        let noFrac = ISO8601DateFormatter()
-        noFrac.formatOptions = [.withInternetDateTime]
-        if let date = noFrac.date(from: trimmed) {
-            return date
-        }
-
-        return nil
     }
 
     private static func normalizeFractionalSeconds(_ input: String) -> String {
@@ -2434,7 +2448,7 @@ public enum Formatters {
             endFrac = input.index(after: endFrac)
         }
         let frac = input[afterDot..<endFrac]
-        guard !frac.isEmpty else { return input }
+        guard !frac.isEmpty, frac.count != 3 else { return input }
         let millis: String
         if frac.count >= 3 {
             millis = String(frac.prefix(3))
@@ -2446,10 +2460,7 @@ public enum Formatters {
 
     /// Formats a Date in RFC3339 UTC with fractional seconds (e.g. "2026-11-20T08:36:15.936Z").
     public static func formatRFC3339UTC(_ date: Date) -> String {
-        let f = ISO8601DateFormatter()
-        f.timeZone = TimeZone(secondsFromGMT: 0)
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: date)
+        timestampLock.withLock { utcMilliseconds.string(from: date) }
     }
 
     /// Formats a Date in RFC3339 with the current local timezone offset (matching Go `oauth2.Token` / Antigravity live bundle).

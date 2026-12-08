@@ -3,7 +3,7 @@
   <h1>Pulsar</h1>
   <p><strong>原生 macOS Liquid Glass 菜单栏 AI 配额监控、多账号安全切换、纯本地 Token 分析与实时 <code>tok/s</code> 测速工具</strong></p>
   <p>
-    <a href="https://github.com/rorywang98-netizen/Pulsar/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/version-v1.5.1-6366F1?style=flat-square" alt="Version v1.5.1" /></a>
+    <a href="https://github.com/rorywang98-netizen/Pulsar/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/version-v1.6.1-6366F1?style=flat-square" alt="Version v1.6.1" /></a>
     <img src="https://img.shields.io/badge/macOS-13%2B%20%7C%20Liquid%20Glass%2026%2F27-0EA5E9?style=flat-square" alt="macOS 13+" />
     <img src="https://img.shields.io/badge/arch-Apple%20Silicon%20(arm64)-10B981?style=flat-square" alt="Apple Silicon" />
     <img src="https://img.shields.io/badge/Swift-AppKit%20%2B%20SwiftUI%20(Zero%20Deps)-F97316?style=flat-square" alt="Pure Swift" />
@@ -19,8 +19,8 @@
 
 | 下载项 | 链接 / 信息 |
 |---|---|
-| **DMG 直链下载（最新 v1.5.1）** | [**Pulsar-v1.5.1-macOS-arm64.dmg**](https://github.com/rorywang98-netizen/Pulsar/releases/download/v1.5.1/Pulsar-v1.5.1-macOS-arm64.dmg) |
-| **GitHub Release 发布页** | [Releases · v1.5.1](https://github.com/rorywang98-netizen/Pulsar/releases/tag/v1.5.1) · [Latest Release](https://github.com/rorywang98-netizen/Pulsar/releases/latest) |
+| **预编译 DMG 下载（最新已发布 v1.5.1）** | [**Pulsar-v1.5.1-macOS-arm64.dmg**](https://github.com/rorywang98-netizen/Pulsar/releases/download/v1.5.1/Pulsar-v1.5.1-macOS-arm64.dmg)（`v1.6.1` 可直接按下方步骤从源码构建/打包 DMG） |
+| **GitHub Release 发布页** | [Releases · Latest](https://github.com/rorywang98-netizen/Pulsar/releases/latest) · [Tag v1.6.1](https://github.com/rorywang98-netizen/Pulsar/releases/tag/v1.6.1) |
 | **SHA-256 校验值** | `8335b0788c1b58e7a01f65e5da94e083c5ea8f187b2ae367b9fa205b824a4907` |
 | **系统要求** | macOS 13.0+（Apple Silicon `arm64`），macOS 26/27 自动启用原生 Liquid Glass 液态玻璃材质 |
 
@@ -38,6 +38,22 @@ xattr -dr com.apple.quarantine /Applications/Pulsar.app
 shasum -a 256 Pulsar-v1.5.1-macOS-arm64.dmg
 # 应输出: 8335b0788c1b58e7a01f65e5da94e083c5ea8f187b2ae367b9fa205b824a4907  Pulsar-v1.5.1-macOS-arm64.dmg
 ```
+
+---
+
+## v1.6.1 新特性与性能优化
+
+- **账号邮箱隐私打码与稳定短标识（`PulsarPrivacy`）**：
+  - 顶栏更多菜单与设置页支持一键开启/关闭 **「邮箱打码」**（默认开启）：主弹窗、菜单栏预览、设置页与悬停提示中的账号邮箱统一脱敏为 `***`，同时为每个账号生成稳定的 6 位非敏感短标识（如 `*** · AF0793`），方便演示与截屏且不改变底层匹配与导入逻辑。
+- **内存占用大幅下降与按需采样重构（`TokenScanCacheFile` v4）**：
+  - 全新 v4 流式 Token 日志扫描缓存（支持 `flock` 跨进程扫描锁、大文件流式分块边界恢复与 inode 轮转感知），配合关闭弹窗即时释放视图树与按需启动实时 `tok/s` 采样，显著降低冷启动峰值内存与后台驻留占用。
+  - 启动期配额刷新新增并发准入控制，避免单个慢账号拖垮冷启动刷新体验；共享 RFC3339 与时区格式化器全面并发安全化。
+- **主弹窗排版与 Token 模型速度表焕新（`TokenModelSpeedTable`）**：
+  - 全新绘制的 Pulsar 品牌图标（含 `scripts/generate_pulsar_icon.swift` 矢量生成脚本）与优化后的明/暗色系调色板（`PulsarPalette`）。
+  - Token 用量页升级五列自适应模型速度对比表（客户端胶囊 / 模型 / 均速 / 最新 / 样本数统一对齐）与四分项 Token 构成展示，适配 `340pt` 至宽屏全宽度无截断。
+- **新版 Codex SQLite 侧边栏分区按账号保存与恢复（`CodexSidebarLayout`）**：
+  - 适配新版 Codex 将自定义分区与置顶排序存放在本机 SQLite（`.codex-global-state.sqlite`）的机制：切换账号时按账号独立备份与按作用域精确恢复本机分区，并带原子回读校验与失败回滚，兼容旧版 JSON 侧边栏保留。
+  - 新增 `--save-codex-sidebar` CLI 子命令，支持在客户端运行中手动保存当前侧边栏布局快照。
 
 ---
 
@@ -112,12 +128,14 @@ shasum -a 256 Pulsar-v1.5.1-macOS-arm64.dmg
 | 服务 | 核心能力 | 认证与配额来源 |
 |---|---|---|
 | **Antigravity** | 多账号安全切换、Google 真实圆形头像、5h / 周多池配额监控、客户端生命周期控制 | 优先直连本机 `language_server` / `daemon/hub_*.json` Connect RPC；远端使用原生 UA 访问 Cloud Code（支持 403 自动回退链路）；完整拆分各模型池 **5 小时** 与 **周** 窗口（含 `Argon · 周`），准确识别 Ultra / Pro 套餐；双装感知 Stable 与 Insiders |
-| **Codex** | 多账号安全切换、5h / 本周配额与 Credits 监控、项目侧边栏同步保留 | 只读活跃账号防触发 `refresh_token_reused`；查询 `wham/usage` 与可选 `rate-limit-reset-credits`；自动忽略 `add_*` 附加限流窗口；支持 `file` / `keyring` / `auto` 存储模式及 `.codex-global-state.json` 本地项目保留与回滚 |
+| **Codex** | 多账号安全切换、5h / 本周配额与 Credits 监控、项目侧边栏同步保留 | 只读活跃账号防触发 `refresh_token_reused`；查询 `wham/usage` 与可选 `rate-limit-reset-credits`；自动忽略 `add_*` 附加限流窗口；支持 `file` / `keyring` / `auto` 存储模式及 SQLite 侧栏恢复，兼容旧版 JSON 项目保留与回滚 |
 | **Claude CLI** | 多账号纯本地被动余量监控、默认配置切换与消耗曲线（**零联网 · 零钥匙串 · 零碰桌面端**） | 仅被动读取本地 `~/.config/pulsar/claude-cli-profiles.json`、隔离配置目录与 `~/.cache/pulsar/claude-cli-quotas/*.json` 状态栏镜像 |
 | **Grok** | SuperGrok / CLI 配额实时监控与 6h OIDC 自动续期 | 只读本地 `~/.grok/auth.json` 并支持 `flock` 加锁 OIDC `refresh_token` 静默续期；主通道 gRPC-web Protobuf，备用代理通道自动回退 |
 | **Cursor** | Ultra 多通道 / 附加美元余额 / 账单周期监控 | 非阻塞只读 SQLite3 查询 `state.vscdb` + Electron SafeStorage AES-128-CBC 解密（静态主密钥持久化于自有钥匙串，跨发版免重复授权）；并发聚合多端点完整展示 Ultra 多通道、按量附加余额与账单周期 |
 | **Kimi** | Kimi Coding 用量监控与 API Key 管理 | 独立 macOS 钥匙串安全存储 API Key，支持自定义 `KIMI_CODE_BASE_URL` |
 | **DeepSeek** | 账户余额监控（CNY / USD 多币种）与 API Key 管理 | 独立 macOS 钥匙串安全存储 API Key，实时展示可用余额与多币种汇总 |
+
+新版 Codex 的分区保存在本机 SQLite 中。通过 Pulsar 切号时，退出的账号会保存自己的本机分区，切回时从该账号最近一次备份恢复。每个账号的备份分开存放，已有 ChatGPT 条目和其他主机条目沿用目标账号的设置。客户端开着时也可以运行 `/Applications/Pulsar.app/Contents/MacOS/RoryOrbit --save-codex-sidebar` 保存当前布局。聊天正文、归档状态和项目权限由 Codex 管理。
 
 ### 3. 顶部状态栏深度定制（周额优先 · 5h+周双显 · 多服务并排 · 14 项指标）
 - **所见即所得实时预览**：设置页顶部内置菜单栏胶囊实时预览，联动官方品牌图标、脉冲星模板标或纯文字模式。
@@ -206,6 +224,9 @@ bash install.sh
 
 # 导出脱敏号池 JSON 快照（零密钥、Claude 仅含本地状态栏镜像）
 /Applications/Pulsar.app/Contents/MacOS/RoryOrbit --export-accountpool-json [--max-age 240] [--refresh]
+
+# 保存当前 Codex 账号的 SQLite 侧边栏分区布局快照
+/Applications/Pulsar.app/Contents/MacOS/RoryOrbit --save-codex-sidebar
 
 # 一次性幂等迁移历史账号与密钥（支持环境变量指定自定义目录）
 /Applications/Pulsar.app/Contents/MacOS/RoryOrbit --migrate-legacy

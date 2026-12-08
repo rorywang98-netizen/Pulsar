@@ -755,7 +755,7 @@ private func testLegacyMigrator() {
         let cbConfigJSON: [String: Any] = [
             "providers": [
                 ["id": "kimi", "enabled": true, "apiKey": "sk-kimi-mock-1234"],
-                ["id": "deepseek", "enabled": true, "tokenAccounts": ["activeIndex": 0, "accounts": [["label": "sigo", "token": "sk-ds-mock-5678"]]]],
+                ["id": "deepseek", "enabled": true, "tokenAccounts": ["activeIndex": 0, "accounts": [["label": "team", "token": "sk-ds-mock-5678"]]]],
                 ["id": "claude", "enabled": false, "apiKey": "sk-ant-forbidden"],
             ],
         ]
@@ -1238,6 +1238,9 @@ private func testAntigravityProvider() async {
 // MARK: - Test 6: CodexProvider & CodexProjectSync
 
 private func testCodexAndProjectSync() async {
+    T.suite("Codex sidebar SQLite: account round trip, scoped recovery and rollback") {
+        try verifyCodexSidebarRoundTrip()
+    }
     T.suite("CodexProvider.Window Classification, prolite & Config Guards") {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         // Deliberately swap slot order: primary_window is weekly (604800), secondary_window is 5h (18000)!
@@ -2544,6 +2547,9 @@ private func testTokenUsageEngine() async {
 // MARK: - Test 10: AccountPoolExporter (Zero-Claude, Kimi/DeepSeek Identity, Zero Credits & @TaskLocal Lock)
 
 private func testAccountPoolExporter() async {
+    await T.asyncSuite("AppStore.StartupQuotaAdmission") {
+        try await verifyStartupQuotaAdmission { T.expect($0, $1) }
+    }
     T.suite("AccountPoolExporter.Zero-Claude, Kimi Identity Omission, DeepSeek Dynamic Account & 0600") {
         let dir = try makeTempDir(prefix: "roryorbit-ap-export")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2572,7 +2578,7 @@ private func testAccountPoolExporter() async {
         reg.upsertAccount(AccountRecord(
             id: "deepseek:api",
             provider: .deepseek,
-            email: "sigo", // Must be emitted dynamically as `account: "sigo"`, never hardcoded "DeepSeek API"
+            email: "team", // Must be emitted dynamically as `account: "team"`, never hardcoded "DeepSeek API"
             displayName: "DeepSeek API",
             plan: PlanInfo(kind: .api, displayName: "API"),
             isActiveLive: true
@@ -2707,7 +2713,7 @@ private func testAccountPoolExporter() async {
 
         // 4. DeepSeek dynamically uses account.email, falling back to account.displayName
         let dsRow = payload.providers["deepseek"]?.first
-        T.expectEqual(dsRow?.account, "sigo", "DeepSeek must use dynamic account.email")
+        T.expectEqual(dsRow?.account, "team", "DeepSeek must use dynamic account.email")
         T.expect(dsRow?.usage?.primary?.resetDescription?.contains("¥88.40") == true)
 
         var regDSFallback = RegistryData()
@@ -4617,7 +4623,7 @@ private func testV110RegressionSuite() async {
     T.suite("V110.PulsarBrandIconsAndBundleAssets") {
         ProviderBrandIcon.clearCache()
 
-        T.expectEqual(AppStore.appVersion, "1.5.1", "AppStore.appVersion must match v1.5.1")
+        T.expectEqual(AppStore.appVersion, "1.6.1", "AppStore.appVersion must match v1.6.1")
 
         // pulsarAppImage() full-color cached loader
         guard let appImg1 = ProviderBrandIcon.pulsarAppImage(),
@@ -8196,7 +8202,7 @@ private func writeSyntheticGenMetadataDB(
 private func testV130RegressionSuite() async {
     // 20.1 QuotaHistoryStore: 0600 atomic persistence, dedup vs 15m heartbeat, 7-day pruning, reset-jump exclusion, hourly peak burn math (`20:00–21:00 -24%`) & AppStore integration
     await T.asyncSuite("V130.QuotaHistoryStorePersistenceAndBurnAnalysis") {
-        T.expectEqual(AppStore.appVersion, "1.5.1", "AppStore.appVersion must be 1.5.1")
+        T.expectEqual(AppStore.appVersion, "1.6.1", "AppStore.appVersion must be 1.6.1")
 
         let dir = try makeTempDir(prefix: "pulsar-v130-history")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -8757,7 +8763,7 @@ private func testV130RegressionSuite() async {
 private func testV140RegressionSuite() async {
     // 21.1 ProviderID, Default Adapters, Brand Icon & Backward-Compatible v1.3.0 -> v1.4.0 Upgrade Migration
     await T.asyncSuite("V140.ProviderMetadataAndUpgradeMigration") {
-        T.expectEqual(AppStore.appVersion, "1.5.1", "AppStore.appVersion must be 1.5.1")
+        T.expectEqual(AppStore.appVersion, "1.6.1", "AppStore.appVersion must be 1.6.1")
         T.expectEqual(
             ProviderID.allCases,
             [.antigravity, .codex, .claude, .grok, .cursor, .kimi, .deepseek],
@@ -10490,6 +10496,15 @@ Task {
     await testV130RegressionSuite()
     await testV140RegressionSuite()
     await testV150RegressionSuite()
+    await T.asyncSuite("V160.TimestampFormatsAndDemandDrivenSampling") {
+        verifyPulsarPresentation { T.expect($0, $1) }
+        await verifyTokenModelSpeedLayout { T.expect($0, $1) }
+        await verifySharedTimestampFormats { T.expect($0, $1) }
+        try await verifyDemandDrivenSampling { T.expect($0, $1) }
+    }
+    await T.asyncSuite("TokenUsageEngine.V4RecoveryAndStreamingBoundaries") {
+        try await verifyTokenScanCacheRecovery { T.expect($0, $1) }
+    }
 
     print("Results: \(T.passed) assertions passed, \(T.failed) failed.")
     fflush(stdout)

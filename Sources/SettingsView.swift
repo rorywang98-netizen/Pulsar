@@ -3,6 +3,8 @@ import SwiftUI
 
 public struct SettingsView: View {
     @ObservedObject public var store: AppStore
+    @ObservedObject private var navigation = PulsarSettingsNavigation.shared
+    @AppStorage(PulsarPrivacy.preferenceKey) private var masksAccountEmails = true
     public var onOpenTokenDashboard: () -> Void
 
     private struct WindowSizePreset: Identifiable {
@@ -36,21 +38,24 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
-        TabView {
+        TabView(selection: $navigation.selection) {
             generalTab
                 .tabItem {
                     Label("通用", systemImage: "gearshape")
                 }
+                .tag(PulsarSettingsPane.general)
 
             providersTab
                 .tabItem {
                     Label("服务与密钥", systemImage: "square.grid.2x2")
                 }
+                .tag(PulsarSettingsPane.providers)
 
             migrationAndDataTab
                 .tabItem {
                     Label("迁移与数据", systemImage: "externaldrive")
                 }
+                .tag(PulsarSettingsPane.migration)
         }
         .padding(16)
         .frame(
@@ -69,6 +74,10 @@ public struct SettingsView: View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 14) {
                 settingsBrandHeader
+                settingsCard(title: "隐私", icon: "eye.slash") {
+                    Toggle("邮箱打码", isOn: $masksAccountEmails)
+                        .help("隐藏邮箱，以稳定的账号短标识区分同名账号。")
+                }
                 softwareUpdateCard
                 startupAndRefreshCard
                 menuBarCustomizationCard
@@ -103,7 +112,7 @@ public struct SettingsView: View {
                         .clipShape(Capsule())
                 }
 
-                Text("多服务配额与账号切换 · 纯本地只读 · 零 Claude 联网")
+                Text("多服务配额与账号切换 · 本机 Token 分析")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -229,7 +238,7 @@ public struct SettingsView: View {
                                 .clipShape(Capsule())
                         }
 
-                        Text(lastCheckedSummary)
+                        Text(PulsarPrivacy.text(lastCheckedSummary, masked: masksAccountEmails))
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
                             .monospacedDigit()
@@ -369,7 +378,7 @@ public struct SettingsView: View {
                 }
 
                 if let notesPreview {
-                    Text(notesPreview)
+                    Text(PulsarPrivacy.text(notesPreview, masked: masksAccountEmails))
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(4)
@@ -534,7 +543,7 @@ public struct SettingsView: View {
                         Text("更新失败")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(Color(nsColor: .systemRed))
-                        Text(message)
+                        Text(PulsarPrivacy.text(message, masked: masksAccountEmails))
                             .font(.system(size: 10.5))
                             .foregroundColor(.primary.opacity(0.88))
                             .fixedSize(horizontal: false, vertical: true)
@@ -582,7 +591,7 @@ public struct SettingsView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(detail)
+                Text(PulsarPrivacy.text(detail, masked: masksAccountEmails))
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -794,7 +803,7 @@ public struct SettingsView: View {
                     }
                 }
                 if !summary.title.isEmpty {
-                    Text(summary.title)
+                    Text(PulsarPrivacy.text(summary.title, masked: masksAccountEmails))
                         .font(.system(size: 12, weight: .medium))
                         .monospacedDigit()
                         .orbitNumericTransition()
@@ -836,7 +845,7 @@ public struct SettingsView: View {
                 .stroke(Color.primary.opacity(0.09), lineWidth: 0.7)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .help(summary.tooltip)
+        .help(PulsarPrivacy.text(summary.tooltip, masked: masksAccountEmails))
     }
 
     // MARK: - Non-Custom Mode Quota Quick Controls
@@ -1333,7 +1342,7 @@ public struct SettingsView: View {
                                     .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
                                     .foregroundColor(.primary)
                                 Spacer(minLength: 8)
-                                Text(previewText)
+                                Text(PulsarPrivacy.text(previewText, masked: masksAccountEmails))
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundColor(.secondary)
                                 Image(systemName: "checkmark")
@@ -1449,7 +1458,7 @@ public struct SettingsView: View {
 
             Spacer(minLength: 4)
 
-            Text(preview)
+            Text(PulsarPrivacy.text(preview, masked: masksAccountEmails))
                 .font(.system(size: 10.5, weight: isSelected ? .medium : .regular, design: .monospaced))
                 .foregroundColor(isSelected ? .primary.opacity(0.85) : .secondary)
                 .padding(.horizontal, 6)
@@ -2413,7 +2422,7 @@ public struct SettingsView: View {
                         )
 
                         if let feedback = apiKeyFeedback {
-                            Text(feedback)
+                            Text(PulsarPrivacy.text(feedback, masked: masksAccountEmails))
                                 .font(.system(size: 11))
                                 .foregroundColor(Color(nsColor: .systemGreen))
                         }
@@ -2641,7 +2650,7 @@ public struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("最近一次迁移摘要")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text(report.summaryText)
+                                Text(PulsarPrivacy.text(report.summaryText, masked: masksAccountEmails))
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundColor(.secondary)
                                     .textSelection(.enabled)
@@ -2661,7 +2670,7 @@ public struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("配置与元数据目录")
                                     .font(.system(size: 12, weight: .medium))
-                                Text(RegistryData.defaultDirectoryURL.path)
+                                Text(PulsarPrivacy.text(RegistryData.defaultDirectoryURL.path, masked: masksAccountEmails))
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
@@ -2833,12 +2842,12 @@ public struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("日归档输出路径")
                             .font(.system(size: 12, weight: .medium))
-                        Text(archivePath)
+                        Text(PulsarPrivacy.text(archivePath, masked: masksAccountEmails))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .help(archivePath)
+                            .help(PulsarPrivacy.text(archivePath, masked: masksAccountEmails))
                     }
                     Spacer(minLength: 8)
                     Button("显示文件") {

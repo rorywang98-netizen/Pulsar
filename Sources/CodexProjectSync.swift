@@ -1,7 +1,6 @@
 import Foundation
 
-/// Preserves non-cloud local projects, thread assignments, and sidebar layout across Codex account switches
-/// in `~/.codex/.codex-global-state.json` with atomic `.bak` backup, readback verification, and rollback.
+/// Uses the desktop's SQLite settings on current releases and the JSON path on legacy releases.
 public enum CodexProjectSync {
 
     // MARK: - Types
@@ -12,6 +11,17 @@ public enum CodexProjectSync {
         public let applied: Bool
         public let reason: String
         fileprivate let originalData: Data?
+        let sqliteChanges: [CodexSidebarLayout.Change]
+
+        init(globalStateURL: URL, backupURL: URL, applied: Bool, reason: String,
+             originalData: Data? = nil, sqliteChanges: [CodexSidebarLayout.Change] = []) {
+            self.globalStateURL = globalStateURL
+            self.backupURL = backupURL
+            self.applied = applied
+            self.reason = reason
+            self.originalData = originalData
+            self.sqliteChanges = sqliteChanges
+        }
 
         public static func noop(globalStateURL: URL, reason: String) -> RollbackHandle {
             RollbackHandle(
@@ -98,6 +108,9 @@ public enum CodexProjectSync {
         from sourceIdentity: CodexAuthIdentity?,
         to targetIdentity: CodexAuthIdentity
     ) throws -> RollbackHandle {
+        if FileManager.default.fileExists(atPath: CodexSidebarLayout.database(in: codexHomeURL).path) {
+            return try CodexSidebarLayout.prepare(home: codexHomeURL, from: sourceIdentity, to: targetIdentity)
+        }
         let globalStateURL = codexHomeURL.appendingPathComponent(globalStateFilename, isDirectory: false)
         let backupURL = globalStateURL.appendingPathExtension("bak")
         let fm = FileManager.default
@@ -200,6 +213,10 @@ public enum CodexProjectSync {
     /// Restores `.codex-global-state.json` from the rollback handle (or `.bak` fallback) after a failed switch.
     public static func rollback(_ handle: RollbackHandle) throws {
         guard handle.applied else { return }
+        if !handle.sqliteChanges.isEmpty {
+            try CodexSidebarLayout.rollback(database: handle.globalStateURL, changes: handle.sqliteChanges)
+            return
+        }
 
         if let original = handle.originalData {
             try KeychainStore.writeAtomicFile(data: original, to: handle.globalStateURL, mode: 0o600)
