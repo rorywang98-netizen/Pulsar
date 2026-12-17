@@ -18,6 +18,8 @@ enum CLIRunner {
           RoryOrbit --version                             显示版本号并退出
           RoryOrbit --help                                显示此帮助信息并退出
           RoryOrbit --save-codex-sidebar                  保存当前账号的本机 Codex 分区，供下次切回时恢复
+          RoryOrbit --set-codex-sidebar-primary            将当前 Codex 账号设为分组和本机项目位置的来源
+          RoryOrbit --share-codex-workspace                启用本机共享的 Codex 聊天、项目和侧栏布局
           RoryOrbit --migrate-legacy                      执行一次性历史账号与密钥迁移（输出 JSON 统计，零密钥）
           RoryOrbit --smoke-quota                         对已配置服务执行只读配额自检并打印脱敏摘要表
           RoryOrbit --export-accountpool-json [选项]      导出 AccountPool 兼容 JSON（零密钥，Claude 仅限本地被动归档）
@@ -270,7 +272,7 @@ enum CLIRunner {
                 let identity = acct.email.isEmpty ? acct.displayName : (masked ? "***" : acct.email)
                 let accountSuffix = masked && provider.supportsMultiAccount ? " · \(PulsarPrivacy.accountCode(acct))" : ""
                 let liveTag = acct.isActiveLive ? " [LIVE]" : ""
-                let planName = (snap.plan ?? acct.plan)?.displayName ?? "-"
+                let planName = (snap.plan ?? acct.plan).map { provider == .codex ? CodexPlan.displayName($0) : $0.displayName } ?? "-"
                 let statusStr = Self.statusKindString(snap.status)
                 let srcStr = snap.sourceLabel.isEmpty ? "-" : snap.sourceLabel
                 printDetail("  - \(identity)\(accountSuffix)\(liveTag) | plan=\(planName) | status=\(statusStr) | source=\(srcStr)")
@@ -467,12 +469,20 @@ enum CLIRunner {
             fflush(stdout)
             Darwin.exit(0)
 
-        case "--save-codex-sidebar":
+        case "--save-codex-sidebar", "--set-codex-sidebar-primary", "--share-codex-workspace":
             do {
                 let home = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
                     ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-                _ = try CodexSidebarLayout.saveCurrent(home: home)
-                print("已保存当前账号的本机 Codex 侧栏。")
+                if first == "--share-codex-workspace" {
+                    let result = try CodexSharedWorkspace.enable(home:home)
+                    print("已为 \(result.owners) 个本机账号启用共享工作区。")
+                } else if first == "--set-codex-sidebar-primary" {
+                    try CodexSidebarLayout.setCurrentAsPrimary(home: home)
+                    print("已将当前 Codex 账号设为侧栏主账号。")
+                } else {
+                    _ = try CodexSidebarLayout.saveCurrent(home: home)
+                    print("已保存当前账号的本机 Codex 侧栏。")
+                }
                 Darwin.exit(0)
             } catch {
                 fputs("保存侧栏失败：\(error.localizedDescription)\n", stderr)
@@ -538,11 +548,16 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
     }
 
     private var store: AppStore!
+    private var workspaceObserver: CodexWorkspaceObserver?
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var settingsWindow: NSWindow?
+    private var codexDeviceLoginWindow: CodexDeviceLoginWindowController?
     private var storeCancellable: AnyCancellable?
+    private var appearanceCancellable: AnyCancellable?
     private var popoverSizeCancellable: AnyCancellable?
+    private var displayCancellable: AnyCancellable?
+    private var popoverChrome = PopoverSizing.estimatedChrome
     private var tooltipSpeedTask: Task<Void, Never>?
     private var quickMenu: NSMenu!
     private var lastStatusItemSnapshot: StatusItemSnapshot?
@@ -556,15 +571,26 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 
         let appStore = AppStore()
         self.store = appStore
+        self.codexDeviceLoginWindow = CodexDeviceLoginWindowController(store: appStore)
+        workspaceObserver = CodexWorkspaceObserver()
 
-        // Configure Liquid Glass translucent popover (follows system Light/Dark mode)
+        // Use the app appearance for the popover arrow and native controls.
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = true
-        pop.appearance = nil
-        pop.contentSize = clampedPopoverSize(from: appStore.registry.settings)
+        pop.appearance = NSApp.appearance
+        pop.contentSize = appStore.visiblePopoverSize
         pop.delegate = self
         self.popover = pop
+
+        // SwiftUI updates the visible content. AppKit owns the popover arrow,
+        // window chrome and native dialogs, which can outlive a SwiftUI view.
+        self.appearanceCancellable = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .map { _ in PulsarTheme.saved() }
+            .prepend(PulsarTheme.saved())
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] theme in self?.applyAppearance(theme) }
 
         // Configure right-click quick menu
         self.quickMenu = buildQuickMenu()
@@ -595,20 +621,27 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
                 self?.updateStatusItem()
             }
 
-        // Sync popover size immediately when dragged or adjusted via presets/settings
+        // Subscribe to the projected size. Display changes must never rewrite
+        // the registry or cause a second write during a drag.
         self.popoverSizeCancellable = appStore.$registry
-            .map { [weak self] registry -> NSSize in
-                self?.clampedPopoverSize(from: registry.settings)
-                    ?? NSSize(width: registry.settings.popoverWidth, height: registry.settings.popoverHeight)
+            .combineLatest(appStore.$popoverLimits)
+            .map { registry, limits in limits.visibleSize(for: registry.settings) }
+            .removeDuplicates()
+            .sink { [weak self] size in self?.syncPopoverContentSize(size) }
+
+        self.displayCancellable = NotificationCenter.default
+            .publisher(for: NSWindow.didChangeScreenNotification)
+            .filter { [weak self] notification in
+                guard let self, let window = notification.object as? NSWindow else { return false }
+                return window === self.statusItem.button?.window
+                    || window === self.popover.contentViewController?.view.window
             }
-            .removeDuplicates { lhs, rhs in
-                abs(lhs.width - rhs.width) < 0.5 && abs(lhs.height - rhs.height) < 0.5
-            }
-            .sink { [weak self] newSize in
-                self?.syncPopoverContentSize(newSize)
-            }
+            .merge(with: NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification))
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshPopoverLimits() }
 
         updateStatusItem()
+        refreshPopoverLimits()
 
         // Trigger initial read-only quota refresh shortly after launch (TokenUsageEngine scans in parallel)
         Task { [weak self] in
@@ -616,40 +649,24 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         }
     }
 
-    private func clampedPopoverSize(from settings: AppSettings) -> NSSize {
-        let width = AppSettings.clamp(
-            settings.popoverWidth,
-            to: AppSettings.popoverWidthRange,
-            fallback: AppSettings.defaultPopoverWidth
-        ).rounded()
-        let height = AppSettings.clamp(
-            settings.popoverHeight,
-            to: AppSettings.popoverHeightRange,
-            fallback: AppSettings.defaultPopoverHeight
-        ).rounded()
-        return NSSize(width: width, height: height)
+    private func refreshPopoverLimits() {
+        let button = statusItem.button
+        let window = button?.window
+        let anchor = button.flatMap { view in
+            window?.convertToScreen(view.convert(view.bounds, to: nil))
+        }
+        // Menu bar items can be mirrored on several displays. While the
+        // popover is open its native window resolves which copy AppKit used.
+        let presentedScreen = popover.isShown ? popover.contentViewController?.view.window?.screen : nil
+        guard let screen = presentedScreen ?? window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let limits = PopoverSizing(visibleFrame: screen.visibleFrame,
+                                   anchor: window?.screen === screen ? anchor : nil, chrome: popoverChrome)
+        if limits != store.popoverLimits { store.popoverLimits = limits }
     }
 
-    private func syncPopoverContentSize(_ targetSize: NSSize) {
-        guard let popover else { return }
-        let clamped = NSSize(
-            width: AppSettings.clamp(
-                Double(targetSize.width),
-                to: AppSettings.popoverWidthRange,
-                fallback: AppSettings.defaultPopoverWidth
-            ).rounded(),
-            height: AppSettings.clamp(
-                Double(targetSize.height),
-                to: AppSettings.popoverHeightRange,
-                fallback: AppSettings.defaultPopoverHeight
-            ).rounded()
-        )
-        let current = popover.contentSize
-        guard abs(current.width - clamped.width) >= 0.5
-            || abs(current.height - clamped.height) >= 0.5 else {
-            return
-        }
-        popover.contentSize = clamped
+    private func syncPopoverContentSize(_ size: NSSize) {
+        guard popover.contentSize != size else { return }
+        popover.contentSize = size
     }
 
     private func buildQuickMenu() -> NSMenu {
@@ -835,17 +852,29 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         tooltipSpeedTask = nil
     }
 
+    private func applyAppearance(_ theme: PulsarTheme) {
+        NSApp.appearance = theme.appearance
+        popover.appearance = theme.appearance
+        popover.contentViewController?.view.layer?.backgroundColor = theme.background.cgColor
+        settingsWindow?.appearance = theme.appearance
+        settingsWindow?.backgroundColor = theme.background
+    }
+
     private func showPopover(from button: NSStatusBarButton, triggerStaleRefresh: Bool = true) {
+        refreshPopoverLimits()
         if popover.contentViewController == nil {
             let controller = NSHostingController(rootView: MenuBarView(
                 store: store,
                 onOpenSettings: { [weak self] in self?.openSettingsWindow() }
             ))
+            // AppKit gets a single, explicit content size. An intrinsic size
+            // from the previous SwiftUI layout would fight a shrinking drag.
+            controller.sizingOptions = []
             controller.view.wantsLayer = true
-            controller.view.layer?.backgroundColor = NSColor.clear.cgColor
+            controller.view.layer?.backgroundColor = PulsarTheme.saved().background.cgColor
             popover.contentViewController = controller
         }
-        syncPopoverContentSize(clampedPopoverSize(from: store.registry.settings))
+        syncPopoverContentSize(store.visiblePopoverSize)
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -864,6 +893,14 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
     }
 
     func popoverDidShow(_ notification: Notification) {
+        if let view = popover.contentViewController?.view, let window = view.window,
+           !view.bounds.isEmpty {
+            let chrome = CGSize(width: window.frame.width - view.bounds.width,
+                                height: window.frame.height - view.bounds.height)
+            if chrome.width >= 0, chrome.height > 0 { popoverChrome = chrome }
+        }
+        refreshPopoverLimits()
+        syncPopoverContentSize(store.visiblePopoverSize)
         store.setPopoverVisible(true)
     }
 
@@ -886,6 +923,7 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
     }
 
     func openSettingsWindow() {
+        refreshPopoverLimits()
         if popover.isShown {
             popover.performClose(nil)
         }
@@ -903,6 +941,9 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
             defer: false
         )
         window.title = "Pulsar · 偏好设置"
+        window.appearance = NSApp.appearance
+        window.backgroundColor = PulsarTheme.saved().background
+        window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 540, height: 520)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -973,6 +1014,7 @@ final class RoryOrbitAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 CLIRunner.handleCLIArgumentsIfPresent()
 
 let app = NSApplication.shared
+app.appearance = PulsarTheme.saved().appearance
 let appDelegate = RoryOrbitAppDelegate()
 app.delegate = appDelegate
 app.run()

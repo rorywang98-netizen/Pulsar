@@ -26,7 +26,10 @@ public struct SettingsView: View {
 
     @State private var kimiAPIKeyDraft: String = ""
     @State private var deepSeekAPIKeyDraft: String = ""
-    @State private var apiKeyFeedback: String? = nil
+    @State private var savingKey: ProviderID?
+    @State private var keyResult: (provider: ProviderID, message: String, failed: Bool)?
+    @State private var layoutSection: LayoutSection = .quota
+    @State private var menuSection: MenuSection = .display
     @State private var isFixedProviderPopoverPresented: Bool = false
 
     public init(
@@ -37,113 +40,101 @@ public struct SettingsView: View {
         self.onOpenTokenDashboard = onOpenTokenDashboard
     }
 
+    private enum LayoutSection: String, CaseIterable {
+        case quota = "账号额度", tokens = "Token 卡片", clients = "客户端顺序"
+    }
+
+    private enum MenuSection: String, CaseIterable {
+        case display = "外观与额度", modules = "模块与顺序", speed = "实时速度"
+    }
+
+    private static let panes: [(id: PulsarSettingsPane, name: String, icon: String)] = [
+        (.general, "通用", "gearshape"),
+        (.menuBar, "菜单栏", "menubar.rectangle"),
+        (.layout, "面板布局", "rectangle.split.3x1"),
+        (.providers, "服务与密钥", "key"),
+        (.migration, "数据与迁移", "externaldrive")
+    ]
+
     public var body: some View {
-        TabView(selection: $navigation.selection) {
-            generalTab
-                .tabItem {
-                    Label("通用", systemImage: "gearshape")
+        VStack(spacing: 0) {
+            settingsNavigation
+            Divider()
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch navigation.selection {
+                    case .general: generalTab
+                    case .menuBar: menuBarCustomizationCard
+                    case .layout: windowSizeAndCardsCard
+                    case .providers: providersTab
+                    case .migration: migrationAndDataTab
+                    }
                 }
-                .tag(PulsarSettingsPane.general)
-
-            providersTab
-                .tabItem {
-                    Label("服务与密钥", systemImage: "square.grid.2x2")
-                }
-                .tag(PulsarSettingsPane.providers)
-
-            migrationAndDataTab
-                .tabItem {
-                    Label("迁移与数据", systemImage: "externaldrive")
-                }
-                .tag(PulsarSettingsPane.migration)
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+            }
+            .id(navigation.selection)
         }
-        .padding(16)
-        .frame(
-            minWidth: 540,
-            idealWidth: 568,
-            maxWidth: .infinity,
-            minHeight: 520,
-            idealHeight: 620,
-            maxHeight: .infinity
-        )
+        .frame(minWidth: 540, idealWidth: 568, maxWidth: .infinity,
+               minHeight: 490, idealHeight: 620, maxHeight: .infinity)
+        .pulsarCanvas()
+        .tint(PulsarInk.blue)
+        .onChange(of: navigation.selection) { pane in
+            if pane != .providers {
+                kimiAPIKeyDraft = ""
+                deepSeekAPIKeyDraft = ""
+                keyResult = nil
+            }
+            if pane != .menuBar { isFixedProviderPopoverPresented = false }
+        }
     }
 
-    // MARK: - General Tab
+    private var settingsNavigation: some View {
+        HStack(spacing: 3) {
+            ForEach(Self.panes, id: \.id) { pane in
+                let selected = navigation.selection == pane.id
+                Button {
+                    navigation.selection = pane.id
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: pane.icon)
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(height: 20)
+                            .accessibilityHidden(true)
+                        Text(pane.name)
+                            .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(selected ? PulsarInk.blue : PulsarInk.muted)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(selected ? PulsarInk.blue.opacity(0.11) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .frame(maxWidth: 692)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity)
+        .background(PulsarInk.canvas)
+    }
 
+    @ViewBuilder
     private var generalTab: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 14) {
-                settingsBrandHeader
-                settingsCard(title: "隐私", icon: "eye.slash") {
-                    Toggle("邮箱打码", isOn: $masksAccountEmails)
-                        .help("隐藏邮箱，以稳定的账号短标识区分同名账号。")
-                }
-                softwareUpdateCard
-                startupAndRefreshCard
-                menuBarCustomizationCard
-                windowSizeAndCardsCard
-                displayAndAlertsCard
-            }
-            .padding(.vertical, 6)
-            .padding(.leading, 2)
-            .padding(.trailing, 8)
+        startupAndRefreshCard
+        settingsCard(title: "外观与隐私", icon: "circle.lefthalf.filled") {
+            PulsarAppearanceControls()
+            Divider()
+            Text("Token 用量在本机统计。刷新额度时，部分服务会访问各自的接口。")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-    }
-
-    private var settingsBrandHeader: some View {
-        HStack(spacing: 11) {
-            PulsarBrandIconView(size: 36, showGlowShadow: true)
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 6) {
-                    Text("Pulsar")
-                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                    Text("v\(AppStore.appVersion)")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundColor(.accentColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 1.5)
-                        .background(Color.accentColor.opacity(0.13))
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.accentColor.opacity(0.28), lineWidth: 0.65)
-                        )
-                        .clipShape(Capsule())
-                }
-
-                Text("多服务配额与账号切换 · 本机 Token 分析")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 4) {
-                Image(systemName: "checkmark.shield.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(Color(nsColor: .systemGreen))
-                Text("纯本地零联网")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(Color(nsColor: .systemGreen))
-                    .fixedSize()
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color(nsColor: .systemGreen).opacity(0.11))
-            .overlay(
-                Capsule()
-                    .stroke(Color(nsColor: .systemGreen).opacity(0.28), lineWidth: 0.65)
-            )
-            .clipShape(Capsule())
-            .help("Token 统计仅只读本地会话日志，绝不联网请求 Claude 或读取 Claude 凭据")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .orbitCardStyle(cornerRadius: 11, hoverLift: false)
+        softwareUpdateCard
     }
 
     // MARK: - Software Update Card (GitHub Releases)
@@ -221,45 +212,22 @@ public struct SettingsView: View {
             return "上次检查：尚未检查"
         }()
 
-        return settingsCard(title: "软件更新（GitHub Releases）", icon: "arrow.down.circle") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
+        return settingsCard(title: "软件更新", icon: "arrow.down.circle") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    PulsarBrandIconView(size: 34, showGlowShadow: false)
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("当前版本")
-                                .font(.system(size: 12, weight: .medium))
-                            Text(formattedVersionTag(AppStore.appVersion))
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundColor(.accentColor)
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.accentColor.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
-
+                        Text("Pulsar \(formattedVersionTag(AppStore.appVersion))")
+                            .font(.headline).monospacedDigit()
                         Text(PulsarPrivacy.text(lastCheckedSummary, masked: masksAccountEmails))
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                            .help(lastChecked.map { "检查时间：\($0.formatted(date: .numeric, time: .shortened))" } ?? "尚未执行过更新检查")
+                            .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                            .help(lastChecked.map { "检查时间 \($0.formatted(date: .numeric, time: .shortened))" } ?? "尚未检查更新")
                     }
-
                     Spacer(minLength: 8)
-
-                    Button {
+                    Button(store.updatePhase == .checking ? "检查中…" : "检查更新") {
                         Task { await store.checkForUpdates(userInitiated: true) }
-                    } label: {
-                        Label(
-                            store.updatePhase == .checking ? "检查中…" : "立即检查更新",
-                            systemImage: "arrow.triangle.2.circlepath"
-                        )
-                        .font(.system(size: 11.5, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .disabled(store.updatePhase.isBusy)
-                    .fixedSize()
                 }
 
                 updatePhaseStatusBox
@@ -268,7 +236,7 @@ public struct SettingsView: View {
                 Divider().opacity(0.35)
 
                 settingsSwitchRow(
-                    title: "自动检查更新（每 12 小时）",
+                    title: "每 12 小时自动检查更新",
                     isOn: Binding(
                         get: { store.registry.settings.autoCheckUpdates },
                         set: { enabled in
@@ -277,16 +245,8 @@ public struct SettingsView: View {
                     )
                 )
 
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(nsColor: .systemGreen))
-                        .padding(.top, 1.5)
-                    Text("仅访问 GitHub Releases（HTTPS 白名单），下载前强制校验 SHA-256，零 Claude 联网")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("从 GitHub Releases 获取更新，安装前校验下载包的 SHA-256。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
         }
     }
@@ -294,7 +254,10 @@ public struct SettingsView: View {
     @ViewBuilder
     private var updatePhaseStatusBox: some View {
         switch store.updatePhase {
-        case .idle, .upToDate:
+        case .idle:
+            Button("前往 GitHub Releases") { store.openUpdateReleasePage() }
+                .buttonStyle(.link)
+        case .upToDate:
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 12.5))
@@ -361,7 +324,7 @@ public struct SettingsView: View {
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(Color.primary.opacity(0.06))
-                            .clipShape(Capsule())
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                             .fixedSize()
                     }
                     Spacer(minLength: 4)
@@ -372,14 +335,14 @@ public struct SettingsView: View {
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(Color.primary.opacity(0.06))
-                            .clipShape(Capsule())
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                             .fixedSize()
                     }
                 }
 
                 if let notesPreview {
                     Text(PulsarPrivacy.text(notesPreview, masked: masksAccountEmails))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
@@ -390,7 +353,7 @@ public struct SettingsView: View {
                         store.startUpdateDownloadAndInstall()
                     } label: {
                         Label("一键下载并更新", systemImage: "arrow.down.to.line")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -435,11 +398,11 @@ public struct SettingsView: View {
                         .font(.system(size: 12))
                         .foregroundColor(.accentColor)
                     Text("正在下载 Pulsar \(formattedVersionTag(info.version))…")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(.primary)
                     Spacer(minLength: 8)
                     Text("\(percent)%")
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .monospacedDigit()
                         .orbitNumericTransition()
                         .foregroundColor(.accentColor)
@@ -497,11 +460,11 @@ public struct SettingsView: View {
                         .padding(.top, 1)
                     VStack(alignment: .leading, spacing: 2.5) {
                         Text("已通过 SHA-256 校验并打开 DMG（\(formattedVersionTag(info.version))）")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                         Text("已自动打开安装包 \(fileName)，请将 Pulsar 拖入 Applications 完成更新。")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -541,10 +504,10 @@ public struct SettingsView: View {
                         .padding(.top, 1)
                     VStack(alignment: .leading, spacing: 2.5) {
                         Text("更新失败")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(Color(nsColor: .systemRed))
                         Text(PulsarPrivacy.text(message, masked: masksAccountEmails))
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11.5))
                             .foregroundColor(.primary.opacity(0.88))
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -555,7 +518,7 @@ public struct SettingsView: View {
                         Task { await store.checkForUpdates(userInitiated: true) }
                     } label: {
                         Label("重试", systemImage: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -588,7 +551,7 @@ public struct SettingsView: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(PulsarPrivacy.text(detail, masked: masksAccountEmails))
@@ -644,7 +607,7 @@ public struct SettingsView: View {
                 Divider().opacity(0.35)
 
                 settingsSwitchRow(
-                    title: "打开菜单栏弹窗时自动刷新过期数据",
+                    title: "打开面板时刷新过期数据",
                     isOn: Binding(
                         get: { store.registry.settings.refreshOnMenuOpen },
                         set: { enabled in
@@ -658,12 +621,12 @@ public struct SettingsView: View {
 
     private var menuBarCustomizationCard: some View {
         let mode = store.registry.settings.menuBarDisplayMode
-        return settingsCard(title: "菜单栏自定义", icon: "menubar.rectangle") {
+        return settingsCard(title: "菜单栏显示", icon: "menubar.rectangle") {
             VStack(alignment: .leading, spacing: 12) {
                 menuBarLivePreviewStrip
 
                 HStack {
-                    Text("菜单栏显示模式")
+                    Text("显示模式")
                     Spacer()
                     Picker("", selection: Binding(
                         get: { store.registry.settings.menuBarDisplayMode },
@@ -697,7 +660,8 @@ public struct SettingsView: View {
         settingsCard(title: "显示与预警", icon: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 11) {
                 settingsSwitchRow(
-                    title: "优先显示剩余百分比（关闭则显示已使用百分比）",
+                    title: "显示剩余额度",
+                    subtitle: "关闭后显示已用百分比。预警始终按剩余额度计算。",
                     isOn: Binding(
                         get: { store.registry.settings.showRemainingPercent },
                         set: { enabled in
@@ -709,7 +673,8 @@ public struct SettingsView: View {
                 Divider().opacity(0.35)
 
                 settingsSwitchRow(
-                    title: "使用相对倒计时显示重置时间（如「2小时15分后重置」）",
+                    title: "重置时间显示为倒计时",
+                    subtitle: "关闭后显示具体日期和时间。",
                     isOn: Binding(
                         get: { store.registry.settings.showResetRelative },
                         set: { enabled in
@@ -726,7 +691,7 @@ public struct SettingsView: View {
                         Spacer()
                         let pct = Int((clampedWarnThreshold * 100.0).rounded())
                         Text("\(pct)%")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .font(.system(size: 12, weight: .semibold))
                             .monospacedDigit()
                             .orbitNumericTransition()
                             .foregroundColor(Color(nsColor: .systemOrange))
@@ -765,18 +730,10 @@ public struct SettingsView: View {
     private var menuBarLivePreviewStrip: some View {
         let summary = store.menuBarSummaryDetail()
         return HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                OrbitPulseDot(
-                    color: summary.isWarning ? Color(nsColor: .systemOrange) : Color(nsColor: .systemGreen),
-                    size: 5.5,
-                    isActive: summary.isWarning
-                )
-                Text("菜单栏实时预览")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .fixedSize()
-            }
-
+            Text("实时预览")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize()
             Spacer(minLength: 8)
 
             HStack(spacing: 5) {
@@ -812,39 +769,11 @@ public struct SettingsView: View {
                         .truncationMode(.tail)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4.5)
-            .background(
-                ZStack {
-                    Capsule().fill(.ultraThinMaterial)
-                    Capsule().fill(
-                        summary.isWarning
-                            ? Color(nsColor: .systemOrange).opacity(0.12)
-                            : Color(nsColor: .controlBackgroundColor).opacity(0.68)
-                    )
-                }
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        summary.isWarning
-                            ? Color(nsColor: .systemOrange).opacity(0.48)
-                            : Color.primary.opacity(0.16),
-                        lineWidth: 0.8
-                    )
-            )
-            .clipShape(Capsule())
             .animation(OrbitMotion.snappy, value: summary)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(11)
         .frame(maxWidth: .infinity)
-        .background(Color.primary.opacity(0.055))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.09), lineWidth: 0.7)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
         .help(PulsarPrivacy.text(summary.tooltip, masked: masksAccountEmails))
     }
 
@@ -880,12 +809,12 @@ public struct SettingsView: View {
                 Image(systemName: "sparkles.rectangle.stack")
                     .font(.system(size: 11))
                     .foregroundColor(.accentColor)
-                Text("想在状态栏并排看多家服务余额，或任选 14 项实时指标？")
-                    .font(.system(size: 10.5))
+                Text("自定义组合可并排显示多个服务和用量指标。")
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                Button("切换自定义组合") {
+                Button("自定义组合") {
                     withAnimation(OrbitMotion.snappy) {
                         store.updateSettings { $0.menuBarDisplayMode = .custom }
                     }
@@ -947,235 +876,238 @@ public struct SettingsView: View {
         let isDefaultModules = (enabledModules == MenuBarCustomConfig.defaultModules)
 
         return VStack(alignment: .leading, spacing: 12) {
-            // 1. Icon style & separator
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Text("图标样式")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                        .fixedSize()
-                    Picker("", selection: Binding(
-                        get: { store.registry.settings.menuBarCustom.iconStyle },
-                        set: { style in
-                            withAnimation(OrbitMotion.snappy) {
-                                store.updateMenuBarCustom { $0.iconStyle = style }
-                            }
-                        }
-                    )) {
-                        ForEach(MenuBarIconStyle.allCases) { style in
-                            Text(iconStyleLabel(for: style)).tag(style)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 152)
-                }
-
-                Spacer(minLength: 6)
-
-                HStack(spacing: 6) {
-                    Text("分隔符")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                        .fixedSize()
-                    Picker("", selection: Binding(
-                        get: { store.registry.settings.menuBarCustom.separator },
-                        set: { sep in
-                            store.updateMenuBarCustom { $0.separator = sep }
-                        }
-                    )) {
-                        ForEach(MenuBarSeparator.allCases) { sep in
-                            Text(sep.displayName).tag(sep)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 124)
-                }
+            Picker("自定义菜单栏", selection: $menuSection) {
+                ForEach(MenuSection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
-            // 2. Service Quota / Balance Fine-Grained Customization
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "gauge.with.dots.needle.67percent")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                    Text("服务配额 / 余额定制")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    if !hasQuotaModule {
-                        Text("需勾选下方配额类模块生效")
-                            .font(.system(size: 10))
+            switch menuSection {
+            case .display:
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Text("图标样式")
+                            .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
-                    }
-                }
-
-                // Default Quota Window + Dual Format
-                quotaWindowSelectorBlock(
-                    window: custom.quotaWindow,
-                    dualFormat: custom.quotaDualFormat,
-                    showDualFormatOption: true,
-                    onSelectWindow: { nextWindow in
-                        withAnimation(OrbitMotion.snappy) {
-                            store.updateMenuBarCustom { $0.quotaWindow = nextWindow }
-                        }
-                    },
-                    onSelectDualFormat: { nextFormat in
-                        withAnimation(OrbitMotion.snappy) {
-                            store.updateMenuBarCustom { $0.quotaDualFormat = nextFormat }
-                        }
-                    }
-                )
-
-                Divider().opacity(0.35)
-
-                // Quota Source: Selected / Lowest / Fixed / Multi-Provider Side-by-Side
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text("配额来源")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Spacer()
-                        if custom.quotaSource == .multi {
-                            Text("支持同时常驻多家服务余额")
-                                .font(.system(size: 10))
-                                .foregroundColor(.accentColor)
-                        }
-                    }
-
-                    Picker("", selection: Binding(
-                        get: { store.registry.settings.menuBarCustom.quotaSource },
-                        set: { source in
-                            withAnimation(OrbitMotion.snappy) {
-                                store.updateMenuBarCustom { $0.quotaSource = source }
+                            .fixedSize()
+                        Picker("", selection: Binding(
+                            get: { store.registry.settings.menuBarCustom.iconStyle },
+                            set: { style in
+                                withAnimation(OrbitMotion.snappy) {
+                                    store.updateMenuBarCustom { $0.iconStyle = style }
+                                }
+                            }
+                        )) {
+                            ForEach(MenuBarIconStyle.allCases) { style in
+                                Text(iconStyleLabel(for: style)).tag(style)
                             }
                         }
-                    )) {
-                        ForEach(MenuBarQuotaSource.allCases) { source in
-                            Text(quotaSourceShortLabel(for: source)).tag(source)
-                        }
+                        .labelsHidden()
+                        .frame(width: 152)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
 
-                    if custom.quotaSource == .fixed {
-                        fixedProviderPickerRow(custom: custom)
-                            .transition(.opacity)
-                    } else if custom.quotaSource == .multi {
-                        multiProviderSelectorCard(custom: custom)
-                            .transition(.opacity)
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 6) {
+                        Text("分隔符")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .fixedSize()
+                        Picker("", selection: Binding(
+                            get: { store.registry.settings.menuBarCustom.separator },
+                            set: { sep in
+                                store.updateMenuBarCustom { $0.separator = sep }
+                            }
+                        )) {
+                            ForEach(MenuBarSeparator.allCases) { sep in
+                                Text(sep.displayName).tag(sep)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 124)
                     }
                 }
 
-                Divider().opacity(0.35)
+                // 2. Service Quota / Balance Fine-Grained Customization
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "gauge.with.dots.needle.67percent")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                        Text("额度和余额")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        if !hasQuotaModule {
+                            Text("在“模块与顺序”中启用额度模块")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                    }
 
-                // Antigravity Pool Preference
-                antigravityPoolSelectorRow
-
-                // Provider Short Prefix Toggle
-                settingsSwitchRow(
-                    title: "显示服务缩写前缀（如 AGY、Codex、DS）",
-                    fontSize: 11.5,
-                    controlSize: .mini,
-                    isOn: Binding(
-                        get: { store.registry.settings.menuBarCustom.showProviderPrefix },
-                        set: { showPrefix in
-                            store.updateMenuBarCustom { $0.showProviderPrefix = showPrefix }
+                    // Default Quota Window + Dual Format
+                    quotaWindowSelectorBlock(
+                        window: custom.quotaWindow,
+                        dualFormat: custom.quotaDualFormat,
+                        showDualFormatOption: true,
+                        onSelectWindow: { nextWindow in
+                            withAnimation(OrbitMotion.snappy) {
+                                store.updateMenuBarCustom { $0.quotaWindow = nextWindow }
+                            }
+                        },
+                        onSelectDualFormat: { nextFormat in
+                            withAnimation(OrbitMotion.snappy) {
+                                store.updateMenuBarCustom { $0.quotaDualFormat = nextFormat }
+                            }
                         }
                     )
-                )
-            }
-            .padding(10)
-            .background(Color.primary.opacity(0.025))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .opacity(hasQuotaModule ? 1.0 : 0.58)
 
-            // 3. All 14 Display Modules & Ordering
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 8) {
-                    Text("显示模块与顺序")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text("已启用 \(enabledModules.count) / \(MenuBarModule.allCases.count)")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundColor(.secondary)
+                    Divider().opacity(0.35)
 
-                    Button("恢复默认") {
-                        withAnimation(OrbitMotion.snappy) {
-                            store.updateMenuBarCustom { cfg in
-                                cfg.modules = MenuBarCustomConfig.defaultModules
+                    // Quota Source: Selected / Lowest / Fixed / Multi-Provider Side-by-Side
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text("配额来源")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer()
+                            if custom.quotaSource == .multi {
+                                Text("支持同时常驻多家服务余额")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.accentColor)
                             }
                         }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(isDefaultModules)
-                    .help("恢复默认启用的 3 项核心模块（服务配额 · 实时速度 · 今日 Tokens）")
-                }
 
-                VStack(spacing: 3) {
-                    ForEach(orderedCustomModules) { module in
-                        customModuleRow(module: module, enabledModules: enabledModules)
+                        Picker("", selection: Binding(
+                            get: { store.registry.settings.menuBarCustom.quotaSource },
+                            set: { source in
+                                withAnimation(OrbitMotion.snappy) {
+                                    store.updateMenuBarCustom { $0.quotaSource = source }
+                                }
+                            }
+                        )) {
+                            ForEach(MenuBarQuotaSource.allCases) { source in
+                                Text(quotaSourceShortLabel(for: source)).tag(source)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+
+                        if custom.quotaSource == .fixed {
+                            fixedProviderPickerRow(custom: custom)
+                                .transition(.opacity)
+                        } else if custom.quotaSource == .multi {
+                            multiProviderSelectorCard(custom: custom)
+                                .transition(.opacity)
+                        }
                     }
+
+                    Divider().opacity(0.35)
+
+                    // Antigravity Pool Preference
+                    antigravityPoolSelectorRow
+
+                    // Provider Short Prefix Toggle
+                    settingsSwitchRow(
+                        title: "显示服务缩写前缀（如 AGY、Codex、DS）",
+                        fontSize: 11.5,
+                        controlSize: .mini,
+                        isOn: Binding(
+                            get: { store.registry.settings.menuBarCustom.showProviderPrefix },
+                            set: { showPrefix in
+                                store.updateMenuBarCustom { $0.showProviderPrefix = showPrefix }
+                            }
+                        )
+                    )
                 }
-                .padding(6)
-                .background(Color.primary.opacity(0.03))
+                .padding(10)
+                .background(Color.primary.opacity(0.025))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.primary.opacity(0.07), lineWidth: 0.7)
+                        .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
 
-            // 4. Token/s Rate Options
-            VStack(alignment: .leading, spacing: 8) {
-                Text("实时测速 (tok/s) 选项")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(.secondary)
+            case .modules:
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 8) {
+                        Text("显示模块与顺序")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text("已启用 \(enabledModules.count) / \(MenuBarModule.allCases.count)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
 
-                HStack {
-                    Text("速率口径")
-                        .font(.system(size: 11.5))
-                    Spacer()
-                    Picker("", selection: Binding(
-                        get: { store.registry.settings.menuBarCustom.rateMetric },
-                        set: { metric in
-                            store.updateMenuBarCustom { $0.rateMetric = metric }
+                        Button("恢复默认") {
+                            withAnimation(OrbitMotion.snappy) {
+                                store.updateMenuBarCustom { cfg in
+                                    cfg.modules = MenuBarCustomConfig.defaultModules
+                                }
+                            }
                         }
-                    )) {
-                        ForEach(MenuBarRateMetric.allCases) { metric in
-                            Text(metric.displayName).tag(metric)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(isDefaultModules)
+                        .help("恢复默认启用的 3 项核心模块（服务配额 · 实时速度 · 今日 Tokens）")
+                    }
+
+                    VStack(spacing: 3) {
+                        ForEach(orderedCustomModules) { module in
+                            customModuleRow(module: module, enabledModules: enabledModules)
                         }
                     }
-                    .labelsHidden()
-                    .frame(width: 195)
                 }
 
-                settingsSwitchRow(
-                    title: "空闲无生成时自动隐藏 tok/s",
-                    fontSize: 11.5,
-                    controlSize: .mini,
-                    isOn: Binding(
-                        get: { store.registry.settings.menuBarCustom.hideRateWhenIdle },
-                        set: { hideIdle in
-                            store.updateMenuBarCustom { $0.hideRateWhenIdle = hideIdle }
+            case .speed:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("实时测速 (tok/s) 选项")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+
+                    HStack {
+                        Text("速率口径")
+                            .font(.system(size: 11.5))
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { store.registry.settings.menuBarCustom.rateMetric },
+                            set: { metric in
+                                store.updateMenuBarCustom { $0.rateMetric = metric }
+                            }
+                        )) {
+                            ForEach(MenuBarRateMetric.allCases) { metric in
+                                Text(metric.displayName).tag(metric)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 195)
+                    }
+
+                    settingsSwitchRow(
+                        title: "空闲无生成时自动隐藏 tok/s",
+                        fontSize: 11.5,
+                        controlSize: .mini,
+                        isOn: Binding(
+                            get: { store.registry.settings.menuBarCustom.hideRateWhenIdle },
+                            set: { hideIdle in
+                                store.updateMenuBarCustom { $0.hideRateWhenIdle = hideIdle }
+                            }
+                        )
                     )
+                }
+                .padding(10)
+                .background(Color.primary.opacity(0.025))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
                 )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                if !hasRateModule {
+                    Text("在“模块与顺序”中启用实时速度或近 60 秒均速后，菜单栏将显示速度。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
-            .padding(10)
-            .background(Color.primary.opacity(0.025))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .opacity(hasRateModule ? 1.0 : 0.58)
         }
     }
 
@@ -1197,7 +1129,7 @@ public struct SettingsView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.accentColor.opacity(0.13))
-                        .clipShape(Capsule())
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 Spacer()
             }
@@ -1214,7 +1146,7 @@ public struct SettingsView: View {
             .pickerStyle(.segmented)
 
             Text(window.descriptionText)
-                .font(.system(size: 10.5))
+                .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -1259,13 +1191,13 @@ public struct SettingsView: View {
                 }
             )) {
                 ForEach(AntigravityPoolPreference.allCases) { pool in
-                    Text(pool.displayName).tag(pool)
+                    Text(pool == .claude ? "Claude / GPT" : pool.displayName).tag(pool)
                 }
             }
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
-            .frame(maxWidth: 256)
+            .frame(maxWidth: 290)
         }
     }
 
@@ -1307,7 +1239,7 @@ public struct SettingsView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text(currentPreview)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
@@ -1343,7 +1275,7 @@ public struct SettingsView: View {
                                     .foregroundColor(.primary)
                                 Spacer(minLength: 8)
                                 Text(PulsarPrivacy.text(previewText, masked: masksAccountEmails))
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundColor(.secondary)
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 10, weight: .semibold))
@@ -1366,6 +1298,7 @@ public struct SettingsView: View {
                 }
                 .padding(8)
                 .frame(width: 224)
+                .pulsarPopoverBackground()
             }
         }
         .padding(.top, 2)
@@ -1464,7 +1397,7 @@ public struct SettingsView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(isSelected ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.05))
-                .clipShape(Capsule())
+                .clipShape(RoundedRectangle(cornerRadius: 4))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .orbitNumericTransition()
@@ -1559,7 +1492,7 @@ public struct SettingsView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(isEnabled ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.05))
-                .clipShape(Capsule())
+                .clipShape(RoundedRectangle(cornerRadius: 4))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 148, alignment: .trailing)
@@ -1603,14 +1536,22 @@ public struct SettingsView: View {
 
     // MARK: - Window Size & Card Customization Section
 
+    @ViewBuilder
     private var windowSizeAndCardsCard: some View {
-        settingsCard(title: "窗口尺寸与卡片", icon: "macwindow.on.rectangle") {
-            VStack(alignment: .leading, spacing: 12) {
-                windowSizesSubCard
-                accountCardCustomizationSubCard
-                tokenCardsCustomizationSubCard
-                tokenClientOrderSubCard
-            }
+        windowSizesSubCard
+        Picker("面板内容", selection: $layoutSection) {
+            ForEach(LayoutSection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        switch layoutSection {
+        case .quota:
+            accountCardCustomizationSubCard
+            displayAndAlertsCard
+        case .tokens:
+            tokenCardsCustomizationSubCard
+        case .clients:
+            tokenClientOrderSubCard
         }
     }
 
@@ -1622,8 +1563,52 @@ public struct SettingsView: View {
 
     private var windowSizesSubCard: some View {
         let s = store.registry.settings
-        let popW = Int(s.popoverWidth.rounded())
-        let popH = Int(s.popoverHeight.rounded())
+        let size = store.visiblePopoverSize
+        let popW = Int(size.width)
+        let popH = Int(size.height)
+        let limits = store.popoverLimits
+        let clipped = s.popoverWidth.rounded() > size.width || s.popoverHeight.rounded() > size.height
+
+        func dimensionRow(_ label: String, bounds: ClosedRange<Double>, isWidth: Bool) -> some View {
+            let adjustable = bounds.lowerBound < bounds.upperBound
+            let value = isWidth ? popW : popH
+            return HStack(spacing: 8) {
+                Text(label)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, alignment: .leading)
+                Slider(
+                    value: Binding(
+                        get: {
+                            let current = store.visiblePopoverSize
+                            return isWidth ? current.width : current.height
+                        },
+                        set: { newValue in
+                            let requested = store.registry.settings
+                            store.updatePopoverSize(
+                                width: isWidth ? newValue.rounded() : requested.popoverWidth,
+                                height: isWidth ? requested.popoverHeight : newValue.rounded(),
+                                persistImmediately: false
+                            )
+                        }
+                    ),
+                    // Slider requires a positive span even when disabled.
+                    in: adjustable ? bounds : bounds.lowerBound...(bounds.lowerBound + 1),
+                    onEditingChanged: { editing in
+                        if !editing {
+                            let requested = store.registry.settings
+                            store.updatePopoverSize(width: requested.popoverWidth, height: requested.popoverHeight)
+                        }
+                    }
+                )
+                .disabled(!adjustable)
+                .help("当前屏幕可用\(label) \(Int(bounds.lowerBound))–\(Int(bounds.upperBound)) pt")
+                Text("\(value) pt")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .frame(minWidth: 50, alignment: .trailing)
+            }
+        }
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
@@ -1631,17 +1616,17 @@ public struct SettingsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.accentColor)
                 Text("主弹窗尺寸")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Text("\(popW) × \(popH) pt")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .font(.system(size: 11, weight: .semibold))
                     .monospacedDigit()
                     .orbitNumericTransition()
                     .foregroundColor(.accentColor)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.11))
-                    .clipShape(Capsule())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                 Button("恢复默认尺寸") {
                     withAnimation(OrbitMotion.snappy) {
                         store.resetWindowSizes()
@@ -1652,93 +1637,12 @@ public struct SettingsView: View {
                 .disabled(isDefaultWindowSizes)
             }
 
-            HStack(spacing: 8) {
-                Text("宽度")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 28, alignment: .leading)
-                Slider(
-                    value: Binding(
-                        get: {
-                            AppSettings.clamp(
-                                store.registry.settings.popoverWidth,
-                                to: AppSettings.popoverWidthRange,
-                                fallback: AppSettings.defaultPopoverWidth
-                            )
-                        },
-                        set: { newWidth in
-                            let snapped = (newWidth / 10.0).rounded() * 10.0
-                            store.updatePopoverSize(
-                                width: snapped,
-                                height: store.registry.settings.popoverHeight,
-                                persistImmediately: false
-                            )
-                        }
-                    ),
-                    in: AppSettings.popoverWidthRange,
-                    step: 10,
-                    onEditingChanged: { editing in
-                        if !editing {
-                            store.updatePopoverSize(
-                                width: store.registry.settings.popoverWidth,
-                                height: store.registry.settings.popoverHeight,
-                                persistImmediately: true
-                            )
-                        }
-                    }
-                )
-                .help("主弹窗宽度：340–680 pt（步进 10 pt）")
-                Text("\(popW) pt")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .frame(width: 44, alignment: .trailing)
-            }
-
-            HStack(spacing: 8) {
-                Text("高度")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 28, alignment: .leading)
-                Slider(
-                    value: Binding(
-                        get: {
-                            AppSettings.clamp(
-                                store.registry.settings.popoverHeight,
-                                to: AppSettings.popoverHeightRange,
-                                fallback: AppSettings.defaultPopoverHeight
-                            )
-                        },
-                        set: { newHeight in
-                            let snapped = (newHeight / 10.0).rounded() * 10.0
-                            store.updatePopoverSize(
-                                width: store.registry.settings.popoverWidth,
-                                height: snapped,
-                                persistImmediately: false
-                            )
-                        }
-                    ),
-                    in: AppSettings.popoverHeightRange,
-                    step: 10,
-                    onEditingChanged: { editing in
-                        if !editing {
-                            store.updatePopoverSize(
-                                width: store.registry.settings.popoverWidth,
-                                height: store.registry.settings.popoverHeight,
-                                persistImmediately: true
-                            )
-                        }
-                    }
-                )
-                .help("主弹窗高度：460–920 pt（步进 10 pt）")
-                Text("\(popH) pt")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .frame(width: 44, alignment: .trailing)
-            }
+            dimensionRow("宽度", bounds: limits.width, isWidth: true)
+            dimensionRow("高度", bounds: limits.height, isWidth: false)
 
             HStack(spacing: 6) {
                 Text("快捷预设")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .fixedSize()
                 Spacer(minLength: 4)
@@ -1765,19 +1669,17 @@ public struct SettingsView: View {
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .padding(.top, 1.5)
-                Text("也可直接拖拽主弹窗左/右/下边缘或底角自由缩放，拉宽至 430pt 以上时 KPI 自动展开为 2×2 网格")
-                    .font(.system(size: 10.5))
+                Text(clipped
+                     ? "已适配当前屏幕。换回大屏后会恢复保存的尺寸。"
+                     : "拖动两侧、底边或底角可调整大小，双击底角复位。当前屏幕最大 \(Int(limits.width.upperBound)) × \(Int(limits.height.upperBound)) pt。")
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.025))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pulsarSurface(radius: 11)
     }
 
     private func sizePresetButton(
@@ -1806,6 +1708,8 @@ public struct SettingsView: View {
         .fixedSize()
     }
 
+    @AppStorage(AccountCardSize.key) private var accountCardScale = AccountCardSize.standard
+
     private var accountCardCustomizationSubCard: some View {
         let cfg = store.registry.settings.accountCardConfig
         let gridColumns = [
@@ -1818,21 +1722,22 @@ public struct SettingsView: View {
                 Image(systemName: "rectangle.topthird.inset.filled")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.accentColor)
-                Text("顶部服务胶囊与额度卡片")
-                    .font(.system(size: 11.5, weight: .semibold))
+                Text("额度卡片")
+                    .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Button("恢复默认") {
                     withAnimation(OrbitMotion.snappy) {
+                        accountCardScale = AccountCardSize.standard
                         store.resetAccountCardConfig()
                     }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .disabled(cfg == .default)
+                .disabled(cfg == .default && accountCardScale == AccountCardSize.standard)
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("顶部服务胶囊额度口径")
+                Text("顶部服务栏显示的额度")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
 
@@ -1856,6 +1761,8 @@ public struct SettingsView: View {
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            AccountCardSizeControl(scale: $accountCardScale)
 
             LazyVGrid(columns: gridColumns, spacing: 6) {
                 compactSwitchTile(
@@ -1912,7 +1819,7 @@ public struct SettingsView: View {
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        Text("关闭时显示全部模型池；开启后 Antigravity 账号卡片仅显示当前追踪池（\(store.registry.settings.menuBarCustom.antigravityPool.displayName)）对应配额")
+                        Text("选定具体模型池后，仅显示该池的额度。选择“最低池”时可查看全部模型池。")
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1951,13 +1858,9 @@ public struct SettingsView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.025))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pulsarSurface(radius: 11)
     }
 
     private func compactSwitchTile(title: String, isOn: Binding<Bool>) -> some View {
@@ -1968,7 +1871,7 @@ public struct SettingsView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.9)
             Spacer(minLength: 4)
-            Toggle("", isOn: isOn)
+            Toggle(title, isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.mini)
@@ -1993,8 +1896,8 @@ public struct SettingsView: View {
                 Image(systemName: "square.grid.2x2")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.accentColor)
-                Text("Token 用量卡片（5 卡）")
-                    .font(.system(size: 11.5, weight: .semibold))
+                Text("Token 用量卡片")
+                    .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Text("已启用 \(dashCfg.visibleCards.count) / \(DashboardTokenCard.allCases.count)")
                     .font(.system(size: 10.5, weight: .medium))
@@ -2038,13 +1941,6 @@ public struct SettingsView: View {
                     )
                 }
             }
-            .padding(6)
-            .background(Color.primary.opacity(0.03))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(Color.primary.opacity(0.07), lineWidth: 0.7)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             settingsSwitchRow(
                 title: "Token 用量卡片使用紧凑密度",
@@ -2058,13 +1954,9 @@ public struct SettingsView: View {
                 )
             )
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.025))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pulsarSurface(radius: 11)
     }
 
     // MARK: - Token Client Filter Bar Ordering
@@ -2123,7 +2015,7 @@ public struct SettingsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.accentColor)
                 Text("客户端筛选栏顺序")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                 if hasCustomOrder {
                     Text("已自定义")
                         .font(.system(size: 9.5, weight: .semibold))
@@ -2131,7 +2023,7 @@ public struct SettingsView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.accentColor.opacity(0.13))
-                        .clipShape(Capsule())
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 Spacer(minLength: 4)
                 Button("恢复默认（按用量排序）") {
@@ -2156,32 +2048,21 @@ public struct SettingsView: View {
                     )
                 }
             }
-            .padding(6)
-            .background(Color.primary.opacity(0.03))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(Color.primary.opacity(0.07), lineWidth: 0.7)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             HStack(alignment: .top, spacing: 5) {
                 Image(systemName: "arrow.left.and.right")
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .padding(.top, 1.5)
-                Text("在主弹窗客户端栏支持鼠标滚轮左右滑动及直接拖拽调整前后顺序")
-                    .font(.system(size: 10.5))
+                Text("调整 Token 用量面板中客户端筛选项的顺序。")
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.025))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.065), lineWidth: 0.7)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pulsarSurface(radius: 11)
     }
 
     private func tokenClientOrderRow(
@@ -2221,7 +2102,7 @@ public struct SettingsView: View {
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1.5)
                     .background(Color.primary.opacity(0.055))
-                    .clipShape(Capsule())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .fixedSize()
             }
 
@@ -2389,339 +2270,276 @@ public struct SettingsView: View {
 
     // MARK: - Providers & API Keys Tab
 
+    @ViewBuilder
     private var providersTab: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 14) {
-                settingsCard(title: "已启用服务", icon: "checkmark.seal") {
-                    VStack(spacing: 8) {
-                        ForEach(ProviderID.allCases) { provider in
-                            providerToggleRow(for: provider)
-                            if provider != ProviderID.allCases.last {
-                                Divider().opacity(0.35)
-                            }
-                        }
-                    }
-                }
-
-                antigravityBehaviorCard
-
-                settingsCard(title: "API Key 安全配置（系统钥匙串）", icon: "key.fill") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        apiKeyConfigRow(
-                            provider: .kimi,
-                            placeholder: "输入 Kimi Coding API Key（不回显明文）",
-                            draft: $kimiAPIKeyDraft
-                        )
-
-                        Divider().opacity(0.35)
-
-                        apiKeyConfigRow(
-                            provider: .deepseek,
-                            placeholder: "输入 DeepSeek API Key（不回显明文）",
-                            draft: $deepSeekAPIKeyDraft
-                        )
-
-                        if let feedback = apiKeyFeedback {
-                            Text(PulsarPrivacy.text(feedback, masked: masksAccountEmails))
-                                .font(.system(size: 11))
-                                .foregroundColor(Color(nsColor: .systemGreen))
-                        }
-
-                        Text("所有 API Key 仅通过 macOS 钥匙串隔离命名空间 com.rory.roryorbit.keys 加密存储，界面与日志绝不输出明文。")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                // Passive local-only Claude CLI safety notice (zero network, zero Keychain, zero Desktop access).
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(nsColor: .systemGreen))
-                        .padding(.top, 1)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Claude CLI 多账号纯本地被动模式（零联网 · 不碰桌面端）")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Text("仅离线读取 ~/.config/pulsar/claude-cli-profiles.json、独立配置目录 .claude.json 与 ~/.cache/pulsar/claude-cli-quotas/ 中的非敏感余量，切号仅更新本地默认配置指针，绝不请求远端接口、读取系统钥匙串/Cookie 或触碰 Claude 桌面端。")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .systemGreen).opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(Color(nsColor: .systemGreen).opacity(0.24), lineWidth: 0.7)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        settingsCard(title: "服务", icon: "square.grid.2x2") {
+            ForEach(ProviderID.allCases) { provider in
+                if provider != ProviderID.allCases.first { Divider() }
+                providerToggleRow(for: provider)
             }
-            .padding(.vertical, 6)
-            .padding(.leading, 2)
-            .padding(.trailing, 8)
         }
-    }
-
-    private var antigravityBehaviorCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                ProviderBrandIconView(provider: .antigravity, size: 15)
-                Text("Antigravity 切号与重启行为")
-                    .font(.system(size: 12.5, weight: .bold))
-            }
-
+        settingsCard(title: "API 密钥", icon: "key") {
+            apiKeyConfigRow(provider: .kimi, draft: $kimiAPIKeyDraft)
+            Divider()
+            apiKeyConfigRow(provider: .deepseek, draft: $deepSeekAPIKeyDraft)
+            Text("密钥存储在 macOS 钥匙串中。输入新密钥并保存，会替换该服务已有的密钥。")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        settingsCard(title: "账号切换", icon: "person.2") {
             settingsSwitchRow(
-                title: "切换 / 重启时同时打开 Antigravity 预览版（Insiders）",
-                subtitle: "默认关闭：切换账号或重启后仅启动正式版 Antigravity，避免同时弹出两个窗口",
+                title: "同时打开 Antigravity 预览版",
+                subtitle: "关闭后，切换账号或重启客户端时仅打开正式版。",
                 isOn: Binding(
                     get: { store.registry.settings.relaunchAntigravityInsiders },
-                    set: { enabled in
-                        store.setRelaunchAntigravityInsiders(enabled)
-                    }
+                    set: { store.setRelaunchAntigravityInsiders($0) }
                 )
             )
+            Divider()
+            Text("Claude CLI").font(.body.weight(.medium))
+            Text("额度来自本机缓存。切换默认配置只影响新终端，不会重启已有会话或更改 Claude 桌面端。")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .orbitCardStyle(cornerRadius: 11, hoverLift: false)
     }
 
     private func providerToggleRow(for provider: ProviderID) -> some View {
-        let isEnabled = store.registry.settings.enabledProviders.contains(provider)
-        let isOnlyEnabled = isEnabled && store.registry.settings.enabledProviders.count <= 1
-
-        return HStack(spacing: 10) {
-            ProviderBrandIconView(
-                provider: provider,
-                size: 18,
-                renderingAccent: isEnabled ? nil : .secondary
-            )
-            .opacity(isEnabled ? 1.0 : 0.45)
-            .frame(width: 22, height: 22)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(provider.displayName)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(isEnabled ? .primary : .secondary)
-                        .fixedSize()
-                    Text(capabilitySummary(for: provider))
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.06))
-                        .clipShape(Capsule())
-                }
+        let enabled = store.registry.settings.enabledProviders
+        let isEnabled = enabled.contains(provider)
+        let isOnlyEnabled = isEnabled && enabled.count <= 1
+        let state = serviceStatus(provider, enabled: isEnabled)
+        return HStack(spacing: 11) {
+            ProviderBrandIconView(provider: provider, size: 20, renderingAccent: isEnabled ? nil : .secondary)
+                .opacity(isEnabled ? 1 : 0.5)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(provider.displayName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(isEnabled ? .primary : .secondary)
+                Text(capabilitySummary(for: provider))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer(minLength: 6)
-
-            Toggle("", isOn: Binding(
+            Spacer(minLength: 4)
+            Text(state.text)
+                .font(.callout).monospacedDigit()
+                .foregroundStyle(state.tint)
+                .fixedSize()
+            Toggle("启用 \(provider.displayName)", isOn: Binding(
                 get: { isEnabled },
                 set: { nextOn in
                     store.updateSettings { settings in
                         var set = Set(settings.enabledProviders)
-                        if nextOn {
-                            set.insert(provider)
-                        } else if set.count > 1 {
-                            set.remove(provider)
-                        }
+                        if nextOn { set.insert(provider) }
+                        else if set.count > 1 { set.remove(provider) }
                         settings.enabledProviders = ProviderID.allCases.filter { set.contains($0) }
                     }
-                    if nextOn {
-                        Task { await store.refreshProvider(provider) }
-                    }
+                    if nextOn { Task { await store.refreshProvider(provider) } }
                 }
             ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            .labelsHidden().toggleStyle(.switch).controlSize(.small)
             .disabled(isOnlyEnabled)
+            .help(isOnlyEnabled ? "至少保留一项服务" : "在额度面板中显示 \(provider.displayName)")
+        }
+    }
+
+    private func serviceStatus(_ provider: ProviderID, enabled: Bool) -> (text: String, tint: Color) {
+        guard enabled else { return ("已关闭", .secondary) }
+        if store.refreshingProviders.contains(provider) { return ("刷新中", .accentColor) }
+        if provider.supportsAPIKeyConfig, store.apiKeyConfiguredMap[provider] == false {
+            return ("未配置密钥", .secondary)
+        }
+        let accounts = store.accounts(for: provider)
+        if provider.supportsMultiAccount, accounts.isEmpty {
+            return (provider == .claude ? "暂无配置" : "暂无账号", .secondary)
+        }
+        guard let status = store.primarySnapshot(for: provider)?.status else { return ("待刷新", .secondary) }
+        switch status {
+        case .loading: return ("刷新中", .accentColor)
+        case .ready(_, let stale):
+            if stale { return ("缓存待更新", PulsarPalette.warning) }
+            if provider.supportsMultiAccount {
+                let ready = accounts.filter { store.snapshot(for: provider, accountId: $0.id)?.status.isReady == true }.count
+                return ("\(ready)/\(accounts.count) 有数据", ready < accounts.count ? PulsarPalette.warning : .secondary)
+            }
+            return ("已获取", .secondary)
+        case .unconfigured: return (provider == .claude ? "等待本地数据" : "未配置", .secondary)
+        case .reauthRequired: return ("需重新授权", PulsarPalette.warning)
+        case .failed: return ("获取失败", PulsarPalette.warning)
         }
     }
 
     private func capabilitySummary(for provider: ProviderID) -> String {
         switch provider {
-        case .antigravity: return "多账号切换 · 本地 RPC + Cloud Code"
-        case .codex: return "多账号切换 · 5小时 / 本周配额"
-        case .claude: return "多账号本地被动 · 零联网 · 5h / 周余量"
-        case .grok: return "CLI 账单配额监控"
-        case .cursor: return "本地会话配额监控"
-        case .kimi: return "API 用量监控"
-        case .deepseek: return "API 余额监控"
+        case .antigravity: return "Google 登录 · 多账号和模型池"
+        case .codex: return "CLI 登录 · 5 小时、周额度和附加额度"
+        case .claude: return "CLI 本地配置 · 5 小时和周额度"
+        case .grok: return "Grok CLI 登录 · 7 天额度"
+        case .cursor: return "Cursor 登录 · 套餐、团队和按量用量"
+        case .kimi: return "Kimi Code API · 套餐和限额窗口"
+        case .deepseek: return "DeepSeek API · 充值余额和赠金"
         }
     }
 
-    private func apiKeyConfigRow(
-        provider: ProviderID,
-        placeholder: String,
-        draft: Binding<String>
-    ) -> some View {
-        let configured = store.apiKeyConfiguredMap[provider] ?? false
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                HStack(spacing: 6) {
-                    ProviderBrandIconView(provider: provider, size: 15)
-                    Text(provider.displayName)
-                        .font(.system(size: 12, weight: .semibold))
-                }
+    private func apiKeyConfigRow(provider: ProviderID, draft: Binding<String>) -> some View {
+        let configured = store.apiKeyConfiguredMap[provider]
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                ProviderBrandIconView(provider: provider, size: 16)
+                Text(provider.displayName).font(.body.weight(.medium))
                 Spacer()
-                Text(configured ? "已配置" : "未配置")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(configured ? Color(nsColor: .systemGreen) : .secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background((configured ? Color(nsColor: .systemGreen) : Color.secondary).opacity(0.14))
-                    .clipShape(Capsule())
+                Text(configured.map { $0 ? "钥匙串已配置" : "未配置" } ?? "状态未知")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-
             HStack(spacing: 8) {
-                SecureField(placeholder, text: draft)
+                SecureField("\(provider.displayName) API Key", text: draft)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5))
-
-                Button("保存") {
-                    let keyValue = draft.wrappedValue
+                    .disabled(savingKey == provider)
+                Button(savingKey == provider ? "保存中…" : "保存") {
+                    let key = draft.wrappedValue
                     draft.wrappedValue = ""
-                    Task {
-                        await store.saveAPIKey(provider: provider, key: keyValue)
-                        apiKeyFeedback = "已更新 \(provider.displayName) 密钥状态"
+                    savingKey = provider
+                    keyResult = nil
+                    Task { @MainActor in
+                        await store.saveAPIKey(provider: provider, key: key)
+                        savingKey = nil
+                        let failed = store.operationBannerIsError &&
+                            store.operationBanner?.contains("\(provider.displayName) API Key") == true
+                        if failed {
+                            keyResult = (provider, "无法写入钥匙串，请检查访问权限后重试。", true)
+                        } else if store.apiKeyConfiguredMap[provider] == true {
+                            keyResult = (provider, "钥匙串已配置。可在上方查看服务的刷新状态。", false)
+                        } else {
+                            keyResult = (provider, "暂时无法确认钥匙串状态。", true)
+                        }
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(savingKey != nil || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let result = keyResult, result.provider == provider, draft.wrappedValue.isEmpty {
+                Text(result.message).font(.callout)
+                    .foregroundStyle(result.failed ? PulsarPalette.warning : Color.secondary)
             }
         }
     }
 
     // MARK: - Migration & Data Tab
 
+    @ViewBuilder
     private var migrationAndDataTab: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 14) {
-                localTokenStatsCard
+        let completed = store.registry.settings.legacyMigrationCompleted
+        localTokenStatsCard
 
-                settingsCard(title: "历史账号与密钥迁移", icon: "arrow.down.doc") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("迁移状态")
-                                .font(.system(size: 12, weight: .medium))
-                            Spacer()
-                            let completed = store.registry.settings.legacyMigrationCompleted
-                            Text(completed ? "已完成初始迁移" : "尚未迁移")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(completed ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background((completed ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange)).opacity(0.14))
-                                .clipShape(Capsule())
-                        }
+        settingsCard(title: "历史账号与密钥迁移", icon: "arrow.down.doc") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("迁移状态")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text(completed ? "已完成初始迁移" : "尚未迁移")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(completed ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background((completed ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange)).opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
 
-                        Text("支持从原 OrbitSwitch 卸载备份（Antigravity / Codex）与 CodexBar（只读导入托管 Codex 账号及 Kimi / DeepSeek API Key）幂等迁移至 Pulsar 独立钥匙串（com.rory.roryorbit.*）。仅在 100% SHA-256 校验通过后才会清理旧 OrbitSwitch 钥匙串项，且绝不修改 CodexBar 原始文件。")
-                            .font(.system(size: 11))
+                Text("从 OrbitSwitch 备份导入 Antigravity 和 Codex 账号，从 CodexBar 导入托管的 Codex 账号及 Kimi、DeepSeek 密钥。校验通过后清理旧的 OrbitSwitch 钥匙串项，保留 CodexBar 源文件。")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await store.runLegacyMigration() }
+                    } label: {
+                        Label(completed ? "重新迁移" : "开始迁移", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(store.busyActionLabel != nil)
+
+                    if store.busyActionLabel != nil {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.75)
+                    }
+                }
+
+                if let report = store.migrationReport {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("最近一次迁移摘要")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(PulsarPrivacy.text(report.summaryText, masked: masksAccountEmails))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
+                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
-
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await store.runLegacyMigration() }
-                            } label: {
-                                Label("重新执行一键迁移", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(store.busyActionLabel != nil)
-
-                            if store.busyActionLabel != nil {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .scaleEffect(0.75)
-                            }
-                        }
-
-                        if let report = store.migrationReport {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("最近一次迁移摘要")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(PulsarPrivacy.text(report.summaryText, masked: masksAccountEmails))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.045))
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
                     }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.045))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-
-                settingsCard(title: "本地数据存储", icon: "folder") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("配置与元数据目录")
-                                    .font(.system(size: 12, weight: .medium))
-                                Text(PulsarPrivacy.text(RegistryData.defaultDirectoryURL.path, masked: masksAccountEmails))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            Spacer()
-                            Button("打开数据目录") {
-                                store.openDataDirectory()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        Divider().opacity(0.35)
-
-                        HStack {
-                            Text("已注册账号总数")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Text("\(store.registry.accounts.count) 个")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .monospacedDigit()
-                        }
-                    }
-                }
-
-                aboutPulsarCard
             }
-            .padding(.vertical, 6)
-            .padding(.leading, 2)
-            .padding(.trailing, 8)
         }
+
+        settingsCard(title: "本地数据存储", icon: "folder") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("配置与元数据目录")
+                            .font(.system(size: 12, weight: .medium))
+                        Text(PulsarPrivacy.text(RegistryData.defaultDirectoryURL.path, masked: masksAccountEmails))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("打开数据目录") {
+                        store.openDataDirectory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Divider().opacity(0.35)
+
+                HStack {
+                    Text("已注册账号总数")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text("\(store.registry.accounts.count) 个")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                }
+            }
+        }
+
+        aboutPulsarCard
     }
 
     private var aboutPulsarCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                PulsarBrandIconView(size: 36, showGlowShadow: true)
+                PulsarBrandIconView(size: 36, showGlowShadow: false)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text("Pulsar v\(AppStore.appVersion)")
-                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .font(.system(size: 13.5, weight: .bold))
                         Spacer(minLength: 6)
-                        Text("兼容标识: RoryOrbit")
-                            .font(.system(size: 10.5, design: .monospaced))
+                        Text("兼容标识 RoryOrbit")
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
 
-                    Text("纯本地只读统计 · 零 Claude 联网 · 绝不读取 Claude 凭据或拉起 CLI 探测。")
+                    Text("本机 Token 统计与多服务额度管理")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(Color(nsColor: .systemGreen))
                         .fixedSize(horizontal: false, vertical: true)
@@ -2736,7 +2554,7 @@ public struct SettingsView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(aboutUpdateStatusColor)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("仅访问 GitHub Releases（HTTPS 白名单），下载前强制校验 SHA-256")
+                    Text("通过 GitHub Releases 检查更新")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2777,19 +2595,21 @@ public struct SettingsView: View {
 
             Divider().opacity(0.35)
 
-            Text("底层数据目录（RoryOrbit）、钥匙串命名空间（com.rory.roryorbit.*）及后台服务均保持兼容沿用，原有授权与号池采集链路不受影响。")
-                .font(.system(size: 10.5))
+            Text("Pulsar 沿用 RoryOrbit 数据目录和 com.rory.roryorbit.* 钥匙串命名空间。")
+                .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .orbitCardStyle(cornerRadius: 11, hoverLift: false)
+        .pulsarSurface(radius: 11)
     }
 
     private var aboutUpdateStatusHeadline: String {
         switch store.updatePhase {
-        case .idle, .upToDate:
+        case .idle:
+            return "当前版本 \(formattedVersionTag(AppStore.appVersion))"
+        case .upToDate:
             if let checkedAt = effectiveLastUpdateCheckAt {
                 return "当前已是最新版本 · 上次检查 \(store.relativeTimeAgoString(since: checkedAt))"
             }
@@ -2833,7 +2653,7 @@ public struct SettingsView: View {
                 }
                 return "当前共 \(snap.totalDaysCount) 天本地记录"
             }
-            return seedExistsOnDisk ? "历史基线已落盘（待本次扫描载入）" : "首次扫描自动导入 112 天历史基线"
+            return seedExistsOnDisk ? "历史基线将在扫描时载入" : "尚未导入历史记录"
         }()
 
         return settingsCard(title: "本地 Token 统计", icon: "chart.bar.xaxis") {
@@ -2843,7 +2663,7 @@ public struct SettingsView: View {
                         Text("日归档输出路径")
                             .font(.system(size: 12, weight: .medium))
                         Text(PulsarPrivacy.text(archivePath, masked: masksAccountEmails))
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -2870,7 +2690,7 @@ public struct SettingsView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .background(Color(nsColor: .systemGreen).opacity(0.14))
-                        .clipShape(Capsule())
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
 
                 if let snap = store.tokenUsage {
@@ -2879,7 +2699,7 @@ public struct SettingsView: View {
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                         Spacer()
-                        Text("已扫描 \(snap.liveScannedFilesCount) 文件 · \(store.relativeTimeAgoString(since: snap.lastScannedAt))更新")
+                        Text("已扫描 \(snap.liveScannedFilesCount) 个文件 · \(store.relativeTimeAgoString(since: snap.lastScannedAt))更新")
                             .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundColor(.secondary)
@@ -2891,7 +2711,7 @@ public struct SettingsView: View {
                         Task { await store.refreshTokenUsage(forceFullRescan: true) }
                     } label: {
                         Label(store.isScanningTokenUsage ? "正在全量扫描..." : "立即全量扫描", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -2904,29 +2724,9 @@ public struct SettingsView: View {
                     }
                 }
 
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(Color(nsColor: .systemGreen))
-                        .padding(.top, 1)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("纯本地只读 · 零 Claude 联网")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color(nsColor: .systemGreen))
-                        Text("仅只读本机已落盘会话日志，绝不联网请求 Claude、绝不拉起 CLI 探测、绝不读取 Claude 凭据。")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .systemGreen).opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .systemGreen).opacity(0.24), lineWidth: 0.7)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("扫描本机日志并更新日归档。扫描时不启动 Claude CLI，也不读取 Claude 凭据。")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -2936,7 +2736,7 @@ public struct SettingsView: View {
     private func settingsSwitchRow(
         title: String,
         subtitle: String? = nil,
-        fontSize: CGFloat = 12,
+        fontSize: CGFloat = 13,
         controlSize: ControlSize = .small,
         isOn: Binding<Bool>
     ) -> some View {
@@ -2949,7 +2749,7 @@ public struct SettingsView: View {
 
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2958,7 +2758,7 @@ public struct SettingsView: View {
 
             Spacer(minLength: 10)
 
-            Toggle("", isOn: isOn)
+            Toggle(title, isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(controlSize)
@@ -2972,18 +2772,13 @@ public struct SettingsView: View {
         icon: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                Text(title)
-                    .font(.system(size: 12.5, weight: .bold))
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            PulsarSectionLabel(title: title, symbol: icon)
+                .accessibilityAddTraits(.isHeader)
             content()
         }
-        .padding(12)
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .orbitCardStyle(cornerRadius: 11, hoverLift: false)
+        .pulsarSurface(radius: 11)
     }
 }

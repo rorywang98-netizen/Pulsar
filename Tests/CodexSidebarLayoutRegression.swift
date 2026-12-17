@@ -115,4 +115,92 @@ func verifyCodexSidebarRoundTrip() throws {
     let recoveredGroups=recoveredState?["sections"] as? [Object]
     try check((recoveredGroups?.first(where:{$0["id"] as? String=="work"})?["hostSectionIds"] as? [String:String])?["local"]=="host-work","existing host section mapping")
     try check(!FileManager.default.fileExists(atPath:temp.appendingPathComponent(".codex-global-state.json").path),"created a legacy store")
+
+    // Enable following after the independent-checkpoint tests. Exercise the same
+    // entry point that switchAccount uses, including a switch between two small accounts.
+    let orderKey = "unified-sidebar-project-order-v1"
+    let bChat = "codex:thread:local:" + UUID().uuidString.lowercased()
+    let bCloud = "chatgpt:conversation:only-in-b"
+    let remoteProject = "codex:project:remote-p"
+    let finance = group("work", "财务", [regular, tk, local, cloud])
+    var master = state([finance, group("empty", "下一组", []), group("private", "云端分组", [cloud])])
+    master["sectionOrder"] = ["pinned","custom:empty","custom:work","custom:private","threads","chats"]
+    master["collapsedSectionIds"] = ["empty"]
+    try set("global","electron-renderer-content-owner",hash(a))
+    currentProjects["remote-p"] = ["id":"remote-p","hostId":"remote"]
+    try set("global","local-projects",currentProjects)
+    let aliasURL = temp.appendingPathComponent("local-store-alias")
+    try FileManager.default.createSymbolicLink(at: aliasURL, withDestinationURL: temp)
+    try set("global","app-server-project-id-by-legacy-project-id-by-host",
+            ["local:"+aliasURL.path:["p":"native-p","ordinary":"native-ordinary"], "ssh:remote":["remote-p":"native-remote"]])
+    try set(aScope,sectionKey,[a.chatgptAccountId:master,"sibling":trap])
+    try set(aScope,orderKey,[regular,"chatgpt:project:a",local,linked,remoteProject])
+    try CodexSidebarLayout.setCurrentAsPrimary(home:temp)
+
+    var alias = group("b-work", "旧财务", [bChat, local, bCloud])
+    alias["hostSectionIds"] = ["local":"host-work","remote":"remote-id"]
+    var secondary = state([alias, group("extra","我的分组",[linked,remote,remoteProject]),group("retired","已撤分组",[regular])])
+    secondary["sectionOrder"] = ["pinned","custom:b-work","custom:extra","custom:retired","threads","chats"]
+    secondary["collapsedSectionIds"] = ["extra"]
+    try set(bScope,sectionKey,[b.chatgptAccountId:secondary,"sibling":trap])
+    try set(bScope,orderKey,[local,"chatgpt:project:b",regular,linked])
+    try set(bScope,pinKey,["target-pin"])
+    let bStart = try get(bScope,sectionKey), orderStart = try get(bScope,orderKey)
+    func inspected(_ scope: String,_ account: String) throws -> Object {
+        let outer = try JSONSerialization.jsonObject(with:Data(try get(scope,sectionKey).utf8)) as? Object
+        guard let own = outer?[account] as? Object else { throw NSError(domain:"SidebarRegression",code:3) }
+        return own
+    }
+    let follow = try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:a,to:b)
+    let bSynced = try inspected(bScope,b.chatgptAccountId)
+    let bs = bSynced["sections"] as? [Object] ?? []
+    try check(bs.compactMap { $0["name"] as? String }.contains("下一组"),"missing empty heading")
+    try check(!bs.contains { ["retired","private","work"].contains($0["id"] as? String ?? "") },"obsolete, cloud-only or duplicate native heading")
+    let bWork = bs.first { ($0["id"] as? String)=="b-work" }
+    try check(bWork?["name"] as? String=="财务","rename via stable host section ID")
+    try check(bWork?["itemKeys"] as? [String]==[bChat,regular,bCloud,local],"shared project slots or private members changed")
+    try check((bWork?["hostSectionIds"] as? [String:String])?["remote"]=="remote-id","remote host binding")
+    try check(bs.first { ($0["id"] as? String)=="extra" }?["itemKeys"] as? [String]==[linked,remote,remoteProject],"private group membership")
+    try check(Set(bSynced["collapsedSectionIds"] as? [String] ?? [])==["extra","empty"],"personal fold state and new heading default")
+    let headings=(bSynced["sectionOrder"] as? [String] ?? []).filter { ["custom:empty","custom:b-work"].contains($0) }
+    try check(headings==["custom:empty","custom:b-work"],"primary custom order")
+    try check(try get(bScope,pinKey)==json(["target-pin"]),"secondary pin order changed")
+    let bOrder=try JSONDecoder().decode([String].self,from:Data(try get(bScope,orderKey).utf8))
+    try check(bOrder==[regular,"chatgpt:project:b",local,linked],"ordinary project order or cloud slot")
+    let firstRaw=try get(bScope,sectionKey)
+    try check(firstRaw.contains("private-marker") && !firstRaw.contains(tk) && !firstRaw.contains(cloud),"account scope leak")
+    try check(!(try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:a,to:b)).applied,"follow replay changed state")
+    try CodexProjectSync.rollback(follow)
+    try check(try get(bScope,sectionKey)==bStart && get(bScope,orderKey)==orderStart,"follow rollback")
+    _ = try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:a,to:b)
+
+    let c = CodexAuthIdentity(canonicalAccountId:"c",userId:"user-c",chatgptAccountId:"account-c",email:"",displayName:"C",plan:nil)
+    let cScope = "electron-owner-atoms:"+hash(c)
+    try set("global","electron-renderer-content-owner",hash(b))
+    master["sections"]=[group("empty","本机工具",[local]),group("work","新财务",[tk])]
+    master["sectionOrder"]=["pinned","custom:work","custom:empty","threads","chats"]
+    try set(aScope,sectionKey,[a.chatgptAccountId:master,"sibling":trap])
+    let mainBefore = try get(aScope,sectionKey)
+    _ = try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:b,to:c)
+    let firstVisit = try inspected(cScope,c.chatgptAccountId)
+    let cs = firstVisit["sections"] as? [Object] ?? []
+    try check(cs.compactMap { $0["name"] as? String }==["新财务","本机工具"],"B to first-visit C did not use A")
+    try check(cs.flatMap { $0["itemKeys"] as? [String] ?? [] }==[local],"a private chat or ungrouped project appeared in C")
+    try set("global","electron-renderer-content-owner",hash(c))
+    _ = try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:c,to:b)
+    let returning = (try inspected(bScope,b.chatgptAccountId)["sections"] as? [Object]) ?? []
+    try check(returning.first { $0["id"] as? String=="b-work" }?["itemKeys"] as? [String]==[bChat,bCloud],"target private items after projects moved out")
+    try check(returning.first { $0["id"] as? String=="empty" }?["itemKeys"] as? [String]==[local],"project moving between primary headings")
+    try check(!returning.flatMap { $0["itemKeys"] as? [String] ?? [] }.contains(regular),"project moved back to ordinary Projects")
+    _ = try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:b,to:a)
+    try check(try get(aScope,sectionKey)==mainBefore,"secondary switch wrote back to primary")
+
+    // A missing destination layout can require personal recovery and following in the same transaction.
+    try set(bScope,sectionKey,["sibling":trap])
+    let missing = try get(bScope,sectionKey)
+    let recoveredFollow = try CodexProjectSync.prepareAndApply(codexHomeURL:temp,from:c,to:b)
+    let recoveredRaw = try get(bScope,sectionKey)
+    try check(recoveredFollow.applied && recoveredRaw.contains("新财务"),"missing layout did not recover and follow")
+    try CodexProjectSync.rollback(recoveredFollow)
+    try check(try get(bScope,sectionKey)==missing,"two-step exact rollback")
 }

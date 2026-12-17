@@ -73,7 +73,7 @@ public enum PopoverTab: String, CaseIterable, Identifiable, Hashable, Sendable {
 @MainActor
 public final class AppStore: ObservableObject {
     public nonisolated static let bundleIdentifier = "com.rory.roryorbit"
-    public nonisolated static let appVersion = "1.6.1"
+    public nonisolated static let appVersion = "1.8.0"
 
     public nonisolated static var defaultAvatarCacheDirectoryURL: URL {
         RegistryData.defaultDirectoryURL.appendingPathComponent("avatars", isDirectory: true)
@@ -118,6 +118,7 @@ public final class AppStore: ObservableObject {
     private var hasSampledLiveSpeedOnce: Bool = false
     private var popoverIsVisible = false
     private var cachedTokenSummary: (selection: TokenUsageDateSelection, client: TokenClientID?, summary: TokenRangeSummary)?
+    private var cachedTokenTrend: (selection: TokenUsageDateSelection, client: TokenClientID?, points: [TokenDailyPoint])?
     private var cachedTokenHeatmap: (client: TokenClientID?, points: [TokenDailyPoint])?
     private var loadedAvatarURLByAccountId: [String: String] = [:]
     private var inFlightAvatarKeys: Set<String> = []
@@ -126,11 +127,16 @@ public final class AppStore: ObservableObject {
 
     let menuBarClockTick = PassthroughSubject<Void, Never>()
     @Published public var registry: RegistryData
+    @Published var popoverLimits = PopoverSizing(visibleFrame: NSScreen.main?.visibleFrame ?? .zero)
+    var visiblePopoverSize: CGSize { popoverLimits.visibleSize(for: registry.settings) }
+
     @Published public var snapshots: [String: QuotaSnapshot] = [:]
     @Published public var clientStatuses: [ProviderID: ClientRuntimeStatus] = [:]
     @Published public var isRefreshing: Bool = false
     @Published public var refreshingProviders: Set<ProviderID> = []
     @Published public var busyActionLabel: String? = nil
+    @Published public var codexDeviceLoginPhase: CodexDeviceLoginPhase? = nil
+    private var codexDeviceLoginCancellation: CodexLoginCancellation?
     @Published public var lastRefreshedAt: Date? = nil
     @Published public var operationBanner: String? = nil
     @Published public var operationBannerIsError: Bool = false
@@ -143,6 +149,7 @@ public final class AppStore: ObservableObject {
         didSet {
             cachedTokenSummary = nil
             cachedTokenHeatmap = nil
+            cachedTokenTrend = nil
         }
     }
     @Published public var tokenUsageDateSelection: TokenUsageDateSelection = .defaultSelection
@@ -731,6 +738,7 @@ public final class AppStore: ObservableObject {
         if !visible {
             cachedTokenSummary = nil
             cachedTokenHeatmap = nil
+            cachedTokenTrend = nil
         }
         updateLiveSpeedPolling()
     }
@@ -849,6 +857,18 @@ public final class AppStore: ObservableObject {
         let summary = tokenUsage.summary(for: selection, clientFilter: clientFilter)
         cachedTokenSummary = (selection, clientFilter, summary)
         return summary
+    }
+
+    // Both the first-screen sparkline and detailed chart share one selection.
+    // A speed update must not walk the daily archive again.
+    func tokenTrend(for selection: TokenUsageDateSelection, client: TokenClientID?) -> [TokenDailyPoint] {
+        if let cachedTokenTrend, cachedTokenTrend.selection == selection, cachedTokenTrend.client == client {
+            return cachedTokenTrend.points
+        }
+        guard let tokenUsage, let summary = tokenUsageSummary(for: selection, clientFilter: client) else { return [] }
+        let points = TokenDailyTrend.series(snapshot: tokenUsage, summary: summary, selection: selection, client: client)
+        cachedTokenTrend = (selection, client, points)
+        return points
     }
 
     func tokenUsageHeatmap(clientFilter: TokenClientID?) -> [TokenDailyPoint] {
@@ -1099,6 +1119,12 @@ public final class AppStore: ObservableObject {
             var fetchedAvatarURLs: [String: String] = [:]
             let fetchAccount: @Sendable (AccountRecord) async -> (AccountRecord, QuotaSnapshot?, String?) = { account in
                 let isLive = account.isActiveLive
+                if provider == .codex, let codex = adapterBox.value as? CodexProvider {
+                    let result = await Self.runWithHardTimeout(seconds: effectiveAccountTimeout) {
+                        await codex.fetchQuotaAndAvatar(for: account, isActiveLive: isLive)
+                    }
+                    return (account, result?.snapshot, result?.avatarURL)
+                }
                 let needsAvatarFetch = (provider == .antigravity)
                     && (Formatters.sanitizedHTTPSURLString(account.avatarURL) == nil)
                 // Isolate each account's fetch under its own hard timeout so 1 slow account
@@ -1416,6 +1442,10 @@ public final class AppStore: ObservableObject {
     }
 
     public func addAccount(provider: ProviderID) async {
+        if provider == .codex, adapters[.codex] is CodexProvider {
+            await addCodexAccountWithDeviceCode()
+            return
+        }
         guard let adapter = adapters[provider] else { return }
         guard busyActionLabel == nil else { return }
 
@@ -1433,6 +1463,95 @@ public final class AppStore: ObservableObject {
             await refreshProvider(provider)
         } catch {
             setBanner("添加账号失败：\(error.localizedDescription)", isError: true, autoClearSeconds: nil)
+        }
+    }
+
+    // MARK: - Codex Device-Code Add Account
+
+    /// Adds a Codex account via "codex login --device-auth". Link + one-time code are shown only in the
+    /// standalone CodexDeviceLoginWindowController window (never logged); busyActionLabel keeps switching blocked.
+    public func addCodexAccountWithDeviceCode() async {
+        guard let codex = adapters[.codex] as? CodexProvider else { return }
+        guard busyActionLabel == nil else { return }
+
+        let cancellation = CodexLoginCancellation()
+        codexDeviceLoginCancellation = cancellation
+        codexDeviceLoginPhase = .waitingForCode
+        busyActionLabel = "等待完成 Codex 设备码授权..."
+        defer {
+            busyActionLabel = nil
+            if codexDeviceLoginCancellation === cancellation {
+                codexDeviceLoginCancellation = nil
+            }
+        }
+
+        do {
+            let newAccount = try await codex.addAccountWithDeviceCode(cancellation: cancellation) { [weak self] prompt in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.codexDeviceLoginCancellation === cancellation,
+                          !cancellation.isCancelled,
+                          self.codexDeviceLoginPhase == .waitingForCode else { return }
+                    self.codexDeviceLoginPhase = .codeReady(prompt)
+                }
+            }
+            registerAddedAccount(newAccount)
+            if codexDeviceLoginPhase != nil {
+                codexDeviceLoginPhase = .succeeded
+            }
+            setBanner("已添加 Codex 账号：\(newAccount.displayName)", isError: false)
+            await refreshProvider(.codex)
+        } catch {
+            if cancellation.isCancelled || (error as? CodexDeviceLoginError) == .cancelled {
+                if codexDeviceLoginPhase != nil {
+                    codexDeviceLoginPhase = .cancelled
+                }
+                setBanner("已取消添加 Codex 账号", isError: false)
+                return
+            }
+            let fallback = (error as? CodexDeviceLoginError)?.suggestsBrowserFallback ?? false
+            codexDeviceLoginPhase = .failed(message: error.localizedDescription, suggestsBrowserFallback: fallback)
+            setBanner("添加账号失败：\(error.localizedDescription)", isError: true, autoClearSeconds: nil)
+        }
+    }
+
+    /// Terminates the running device-code login; the window then shows the cancelled state.
+    public func cancelCodexDeviceLogin() {
+        codexDeviceLoginCancellation?.cancel()
+    }
+
+    /// Closes the device-code window, cancelling a login that is still in progress.
+    public func dismissCodexDeviceLogin() {
+        if codexDeviceLoginPhase?.isInProgress == true {
+            codexDeviceLoginCancellation?.cancel()
+        }
+        codexDeviceLoginPhase = nil
+    }
+
+    /// Fallback to the original localhost browser-callback login.
+    public func retryCodexAddWithBrowserLogin() async {
+        codexDeviceLoginPhase = nil
+        guard let codex = adapters[.codex] as? CodexProvider else { return }
+        guard busyActionLabel == nil else { return }
+
+        busyActionLabel = "等待完成 Codex 浏览器授权..."
+        defer { busyActionLabel = nil }
+
+        do {
+            let newAccount = try await codex.addAccountWithBrowserLogin()
+            registerAddedAccount(newAccount)
+            setBanner("已添加 Codex 账号：\(newAccount.displayName)", isError: false)
+            await refreshProvider(.codex)
+        } catch {
+            setBanner("添加账号失败：\(error.localizedDescription)", isError: true, autoClearSeconds: nil)
+        }
+    }
+
+    private func registerAddedAccount(_ account: AccountRecord) {
+        registry.upsertAccount(account)
+        persistRegistryQuietly()
+        if shouldPrewarmAvatars {
+            ensureAvatarLoaded(for: account)
         }
     }
 
@@ -1553,6 +1672,7 @@ public final class AppStore: ObservableObject {
         snapshots.removeValue(forKey: Self.snapshotKey(provider: provider, accountId: account.id))
         avatarImages.removeValue(forKey: account.id)
         loadedAvatarURLByAccountId.removeValue(forKey: account.id)
+        if provider == .antigravity { refreshCodexPeerAvatars() }
         refreshBestRemainingBadges()
         do {
             try registry.save(to: registryURL)
@@ -1843,8 +1963,11 @@ public final class AppStore: ObservableObject {
             || abs(registry.settings.popoverHeight - clampedHeight) > 0.001
 
         if changed {
-            registry.settings.popoverWidth = clampedWidth
-            registry.settings.popoverHeight = clampedHeight
+            // Publish one size per drag event, including diagonal drags.
+            var settings = registry.settings
+            settings.popoverWidth = clampedWidth
+            settings.popoverHeight = clampedHeight
+            registry.settings = settings
         }
 
         if persistImmediately {
@@ -2150,8 +2273,7 @@ public final class AppStore: ObservableObject {
                 candidateWindows = matched.isEmpty ? snap.windows : matched
             }
         case .codex:
-            let core = snap.windows.filter { !$0.id.hasPrefix("add_") }
-            candidateWindows = core.isEmpty ? snap.windows : core
+            candidateWindows = PulsarQuota.codexMain(snap.windows)
         case .claude, .grok, .cursor, .kimi, .deepseek:
             candidateWindows = snap.windows
         }
@@ -2996,6 +3118,9 @@ public final class AppStore: ObservableObject {
                 let metrics = Self.extractQuotaMetrics(for: provider, snapshot: snap, agPool: agPool)
                 let labelPrefix = showRemaining ? "剩余" : "已用"
                 var parts: [String] = []
+                if provider == .codex, let plan = snap.plan ?? primaryAccount(for: .codex)?.plan, plan.kind != .unknown {
+                    parts.append(CodexPlan.displayName(plan))
+                }
                 if let h5 = metrics.fiveHourPercent, let wk = metrics.weeklyPercent {
                     let d5 = Self.displayPercentInt(h5, showRemaining: showRemaining)
                     let dw = Self.displayPercentInt(wk, showRemaining: showRemaining)
@@ -3151,7 +3276,7 @@ public final class AppStore: ObservableObject {
 
     public func relativeTimeAgoString(since date: Date, now: Date = Date()) -> String {
         let delta = max(0, Int(now.timeIntervalSince(date)))
-        if delta < 45 {
+        if delta < 60 {
             return "刚刚"
         }
         if delta < 3600 {
@@ -3326,9 +3451,34 @@ public final class AppStore: ObservableObject {
     }
 
     private func prewarmMissingAvatarImages(for accounts: [AccountRecord]) {
-        for account in accounts where Formatters.sanitizedHTTPSURLString(account.avatarURL) != nil {
+        for account in accounts where account.provider == .codex || account.avatarURL != nil {
             ensureAvatarLoaded(for: account)
         }
+        if accounts.first?.provider == .antigravity && accounts.allSatisfy({ $0.provider == .antigravity }) {
+            refreshCodexPeerAvatars()
+        }
+    }
+
+    private func refreshCodexPeerAvatars() {
+        for account in registry.accounts(for: .codex) where CodexAvatar.trustedURL(account.avatarURL) == nil {
+            ensureAvatarLoaded(for: account)
+        }
+    }
+
+    public func avatarSourceLabel(for account: AccountRecord) -> String? {
+        guard account.provider == .codex, avatarImages[account.id] != nil,
+              let loaded = loadedAvatarURLByAccountId[account.id] else { return nil }
+        if loaded == CodexAvatar.trustedURL(account.avatarURL) { return "Codex 账号头像" }
+        if loaded == CodexAvatar.cachedPeerURL(for: account, among: registry.accounts) {
+            return "同邮箱的本机缓存头像"
+        }
+        return nil
+    }
+
+    private func avatarURL(for account: AccountRecord) -> String? {
+        guard account.provider == .codex else { return Formatters.sanitizedHTTPSURLString(account.avatarURL) }
+        return CodexAvatar.trustedURL(account.avatarURL)
+            ?? CodexAvatar.cachedPeerURL(for: account, among: registry.accounts)
     }
 
     public nonisolated static func avatarCacheFileURL(
@@ -3341,7 +3491,7 @@ public final class AppStore: ObservableObject {
 
     public func ensureAvatarLoaded(for account: AccountRecord) {
         let accountId = account.id
-        guard let urlString = Formatters.sanitizedHTTPSURLString(account.avatarURL),
+        guard let urlString = avatarURL(for: account),
               let requestURL = URL(string: urlString) else {
             if avatarImages[accountId] != nil {
                 avatarImages.removeValue(forKey: accountId)
@@ -3355,7 +3505,19 @@ public final class AppStore: ObservableObject {
             return
         }
 
-        let requestKey = "\(accountId)|\(urlString)"
+        if account.provider == .codex, loadedAvatarURLByAccountId[accountId] != nil {
+            loadedAvatarURLByAccountId.removeValue(forKey: accountId)
+            avatarImages.removeValue(forKey: accountId)
+        }
+        let localOnly = account.provider == .codex && CodexAvatar.trustedURL(account.avatarURL) == nil
+        if localOnly, let peer = registry.accounts.first(where: {
+            $0.provider == .antigravity && loadedAvatarURLByAccountId[$0.id] == urlString
+        }), let cached = avatarImages[peer.id] {
+            loadedAvatarURLByAccountId[accountId] = urlString
+            avatarImages[accountId] = cached
+            return
+        }
+        let requestKey = "\(accountId)|\(localOnly)|\(urlString)"
         guard !inFlightAvatarKeys.contains(requestKey) else {
             return
         }
@@ -3373,7 +3535,9 @@ public final class AppStore: ObservableObject {
                 url: requestURL,
                 cacheDirectoryURL: cacheDir,
                 cacheFileURL: cacheFileURL,
-                session: session
+                session: session,
+                localOnly: localOnly,
+                isCodex: account.provider == .codex
             ).map { UncheckedSendableBox($0) }
 
             await MainActor.run { [weak self] in
@@ -3384,7 +3548,7 @@ public final class AppStore: ObservableObject {
                     guard let current = self.registry.accounts.first(where: {
                         $0.id == accountId && $0.provider == account.provider
                     }),
-                    Formatters.sanitizedHTTPSURLString(current.avatarURL) == urlString else {
+                    self.avatarURL(for: current) == urlString else {
                         return
                     }
                 }
@@ -3392,6 +3556,7 @@ public final class AppStore: ObservableObject {
                 if let loadedImage = loadedImageBox?.value {
                     self.loadedAvatarURLByAccountId[accountId] = urlString
                     self.avatarImages[accountId] = loadedImage
+                    if account.provider == .antigravity { self.refreshCodexPeerAvatars() }
                 }
             }
         }
@@ -3412,7 +3577,9 @@ public final class AppStore: ObservableObject {
         url: URL,
         cacheDirectoryURL: URL,
         cacheFileURL: URL,
-        session: URLSession
+        session: URLSession,
+        localOnly: Bool,
+        isCodex: Bool
     ) async -> NSImage? {
         guard url.scheme?.lowercased() == "https" else { return nil }
 
@@ -3422,17 +3589,20 @@ public final class AppStore: ObservableObject {
             return cachedImage
         }
 
+        guard !localOnly else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 15.0
         request.setValue("image/*", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await session.data(for: request)
+            let delegate = isCodex ? CodexAvatar.ImageDelegate() : nil
+            let (data, response) = try await session.data(for: request, delegate: delegate)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
                 return nil
             }
+            if isCodex && response.url != url { return nil }
             if let finalScheme = response.url?.scheme?.lowercased(), finalScheme != "https" {
                 return nil
             }

@@ -1036,16 +1036,7 @@ public final class AccountPoolExporter: @unchecked Sendable {
 
     private static func codexLoginMethod(_ plan: PlanInfo?) -> String? {
         guard let plan else { return nil }
-        switch plan.kind {
-        case .prolite: return "Pro 100"
-        case .pro: return "Pro 200"
-        case .plus: return "Plus"
-        case .team: return "Team"
-        case .business: return "Business"
-        case .enterprise: return "Enterprise"
-        case .free: return "Free"
-        default: return sanitizeSafeText(plan.displayName)
-        }
+        return sanitizeSafeText(CodexPlan.displayName(plan))
     }
 
     private static func cursorLoginMethod(_ plan: PlanInfo?) -> String? {

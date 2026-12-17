@@ -2,12 +2,13 @@ import Foundation
 import SQLite3
 
 /// New desktop releases store sidebar settings in (scope, key) SQLite rows.
-/// Save the outgoing owner's local layout and recover the incoming owner's own
-/// checkpoint. The existing switch coordinator calls this while the client is closed.
+/// The switch coordinator saves personal checkpoints and applies the selected
+/// primary account's project layout while the desktop client is closed.
 enum CodexSidebarLayout {
     typealias Object = [String: Any]
     private static let sectionKey = "sidebar-custom-sections-v3"
     private static let pinOrderKey = "app-server-pinned-thread-order-v1"
+    private static let projectOrderKey = "unified-sidebar-project-order-v1"
     private static let threadPrefix = "codex:thread:local:"
     private static let projectPrefix = "codex:project:"
 
@@ -18,7 +19,7 @@ enum CodexSidebarLayout {
         let after: String
     }
 
-    private struct Owner {
+    struct Owner {
         let hash: String
         let account: String
         var scope: String { "electron-owner-atoms:" + hash }
@@ -58,7 +59,7 @@ enum CodexSidebarLayout {
 
     static func database(in home: URL) -> URL { home.appendingPathComponent(".codex-global-state.sqlite") }
 
-    private static func object(_ raw: String?) throws -> Object {
+    static func object(_ raw: String?) throws -> Object {
         guard let raw else { return [:] }
         guard let dict = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? Object else {
             throw failure("侧栏设置的格式无法识别")
@@ -72,8 +73,8 @@ enum CodexSidebarLayout {
         guard let raw else { return nil }
         return try JSONDecoder().decode([String].self, from: Data(raw.utf8))
     }
-    private static func json(_ value: Any) throws -> String {
-        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+    static func json(_ value: Any) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
         return String(decoding: data, as: UTF8.self)
     }
     private static func localProjects(_ db: Store) throws -> Set<String> {
@@ -89,16 +90,37 @@ enum CodexSidebarLayout {
         return UUID(uuidString: id) != nil ? id : nil
     }
 
-    private static func activeOwner(_ db: Store) throws -> Owner? {
-        guard let active = try db.activeHash(),
-              let raw = try db.value("electron-owner-atoms:" + active, "settings-workspace-owner-v1") else { return nil }
+    static func resolveOwner(_ hash: String?, in db: Store) throws -> Owner? {
+        guard let hash,
+              let raw = try db.value("electron-owner-atoms:" + hash, "settings-workspace-owner-v1") else { return nil }
         for key in try object(raw).keys {
             guard let parts = try? JSONDecoder().decode([String].self, from: Data(key.utf8)),
                   parts.count == 3, parts[2] == "local" else { continue }
             let owner = Owner(user: parts[1], account: parts[0])
-            if owner.hash == active { return owner }
+            if owner.hash == hash { return owner }
         }
         return nil
+    }
+
+    private static func primaryFile(_ home: URL) -> URL {
+        home.appendingPathComponent("roryorbit-sidebar-checkpoints/primary-owner.json")
+    }
+
+    /// Register a stable settings owner once. Switching the active account does not change this choice.
+    static func setCurrentAsPrimary(home: URL) throws {
+        guard !CodexSharedWorkspace.isEnabled(home) else {
+            throw failure("当前已启用本机共享工作区，各登录账号都可整理侧栏。")
+        }
+        let db = try Store(database(in: home), readOnly: true)
+        try db.transaction(write: false) {
+            guard let owner = try resolveOwner(db.activeHash(), in: db),
+                  let own = try object(db.value(owner.scope, sectionKey))[owner.account] as? Object,
+                  own["sections"] is [Object] else { throw failure("当前 Codex 账号的侧栏尚未就绪") }
+            let path = primaryFile(home)
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try KeychainStore.writeAtomicFile(data: JSONEncoder().encode(owner.hash), to: path, mode: 0o600)
+        }
     }
 
     /// Seed a checkpoint while the app is open. Its owner comes from the client's settings;
@@ -107,7 +129,7 @@ enum CodexSidebarLayout {
     static func saveCurrent(home: URL) throws -> URL {
         let db = try Store(database(in: home), readOnly: true)
         return try db.transaction(write: false) {
-            guard let owner = try activeOwner(db), try capture(db, owner, home) else {
+            guard let owner = try resolveOwner(db.activeHash(), in: db), try capture(db, owner, home) else {
                 throw failure("当前账号尚无可保存的侧栏")
             }
             return owner.file(in: home)
@@ -116,23 +138,49 @@ enum CodexSidebarLayout {
 
     static func prepare(home: URL, from source: CodexAuthIdentity?, to target: CodexAuthIdentity) throws -> CodexProjectSync.RollbackHandle {
         let url = database(in: home)
+        if CodexSharedWorkspace.isEnabled(home) {
+            // This flush belongs to the machine workspace, independently of whether
+            // the subsequent login succeeds. Individual-account rollback has no work here.
+            _ = try CodexSharedWorkspace.synchronize(home: home, incoming: Owner(target))
+            return .noop(globalStateURL: url, reason: "sqlite-shared-workspace")
+        }
         let db = try Store(url, readOnly: false)
         let destination = Owner(target)
         let path = destination.file(in: home)
+        var followedPrimary = false
         let changes = try db.transaction(write: true) { () -> [Change] in
-            let outgoing = try source.map(Owner.init) ?? activeOwner(db)
+            let outgoing = try source.map(Owner.init) ?? resolveOwner(db.activeHash(), in: db)
             if let outgoing, try db.activeHash() == outgoing.hash {
                 _ = try capture(db, outgoing, home)
                 if outgoing.hash == destination.hash { return [] }
             }
-            guard FileManager.default.fileExists(atPath: path.path) else { return [] }
-            let saved = try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: path))
-            guard saved.version == 1, saved.owner == destination.hash else { throw failure("侧栏备份与目标账号不匹配") }
-            return try restore(saved, to: destination, in: db, home: home)
+            func recoverPersonalLayout() throws -> [Change] {
+                guard FileManager.default.fileExists(atPath: path.path) else { return [] }
+                let saved = try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: path))
+                guard saved.version == 1, saved.owner == destination.hash else { throw failure("侧栏备份与目标账号不匹配") }
+                return try restore(saved, to: destination, in: db, home: home)
+            }
+            let preference = primaryFile(home)
+            guard FileManager.default.fileExists(atPath: preference.path) else { return try recoverPersonalLayout() }
+            let hash = try JSONDecoder().decode(String.self, from: Data(contentsOf: preference))
+            guard let primary = try resolveOwner(hash, in: db),
+                  let sourceLayout = try object(db.value(primary.scope, sectionKey))[primary.account] as? Object,
+                  sourceLayout["sections"] is [Object] else { return try recoverPersonalLayout() }
+            let targetValue = try object(db.value(destination.scope, sectionKey))[destination.account]
+            guard targetValue == nil || targetValue is Object else { throw failure("目标账号的侧栏格式无法识别") }
+            let targetLayout = targetValue as? Object
+            // Live private items take precedence over older checkpoints. Recover a missing
+            // personal layout before projecting shared headings and local projects into it.
+            var result = targetLayout?["sections"] == nil ? try recoverPersonalLayout() : []
+            if primary.hash != destination.hash {
+                result += try follow(primary, layout: sourceLayout, to: destination, in: db, home: home)
+                followedPrimary = true
+            }
+            return result
         }
-        return .init(globalStateURL: url, backupURL: path, applied: !changes.isEmpty,
-                     reason: changes.isEmpty ? "sqlite-personal-layout-current-or-new" : "sqlite-personal-layout-restored",
-                     sqliteChanges: changes)
+        let reason = followedPrimary ? "sqlite-primary-sidebar" :
+            (changes.isEmpty ? "sqlite-personal-layout-current-or-new" : "sqlite-personal-layout-restored")
+        return .init(globalStateURL: url, backupURL: path, applied: !changes.isEmpty, reason: reason, sqliteChanges: changes)
     }
 
     private static func capture(_ db: Store, _ owner: Owner, _ home: URL) throws -> Bool {
@@ -169,7 +217,7 @@ enum CodexSidebarLayout {
 
     /// Substitute only managed slots. Everything newly added or belonging to Work/another
     /// host retains its section and relative order. Add any missing saved items at the end.
-    private static func arrange(_ current: [String], managed: Set<String>, desired: [String]) -> [String] {
+    static func arrange(_ current: [String], managed: Set<String>, desired: [String]) -> [String] {
         var next = desired.makeIterator()
         var result: [String] = []
         for key in current {
@@ -179,6 +227,37 @@ enum CodexSidebarLayout {
         }
         while let extra = next.next() { result.append(extra) }
         return result
+    }
+
+    private static func follow(_ primary: Owner, layout: Object, to target: Owner, in db: Store, home: URL) throws -> [Change] {
+        let catalogURL = home.appendingPathComponent("state_5.sqlite")
+        guard FileManager.default.fileExists(atPath: catalogURL.path) else { return [] }
+        let catalog = try Store(catalogURL, readOnly: true)
+        let hostSections = Set(try catalog.strings("SELECT id FROM thread_sections"))
+        let registered = try object(db.value("global", "local-projects"))
+        let maps = try object(db.value("global", "app-server-project-id-by-legacy-project-id-by-host"))
+        let projects = CodexSidebarFollow.localProjectKeys(registered, hostMaps: maps,
+                                                           localHost: CodexProjectSync.localHostKey(codexHomeURL: home))
+        let raw = try db.value(target.scope, sectionKey)
+        var states = try object(raw)
+        let own = states[target.account] as? Object ?? [:]
+        let updated = try CodexSidebarFollow.project(layout, into: own, projects: projects, liveHostSections: hostSections)
+        var changes: [Change] = []
+        if !(own as NSDictionary).isEqual(to: updated) {
+            states[target.account] = updated
+            changes.append(.init(scope: target.scope, key: sectionKey, before: raw, after: try json(states)))
+        }
+        if let order = try stringArray(db.value(primary.scope, projectOrderKey)) {
+            let before = try db.value(target.scope, projectOrderKey)
+            let current = try stringArray(before) ?? []
+            let shared = CodexSidebarFollow.unique(order.filter(projects.contains))
+            let next = arrange(current, managed: Set(shared), desired: shared)
+            if next != current {
+                changes.append(.init(scope: target.scope, key: projectOrderKey, before: before, after: try json(next)))
+            }
+        }
+        try write(changes, in: db)
+        return changes
     }
 
     private static func restore(_ saved: Checkpoint, to owner: Owner, in db: Store, home: URL) throws -> [Change] {
@@ -252,24 +331,28 @@ enum CodexSidebarLayout {
             let next = arrange(current, managed: Set(current.filter { UUID(uuidString: $0) != nil }), desired: preferred + extra)
             if next != current { changes.append(.init(scope: owner.scope, key: pinOrderKey, before: raw, after: try json(next))) }
         }
+        try write(changes, in: db)
+        return changes
+    }
+
+    private static func write(_ changes: [Change], in db: Store) throws {
         for change in changes {
             try db.set(change.scope, change.key, change.after)
             guard try db.value(change.scope, change.key) == change.after else { throw failure("分区恢复后的回读校验失败") }
         }
-        return changes
     }
 
     static func rollback(database: URL, changes: [Change]) throws {
         let db = try Store(database, readOnly: false)
         try db.transaction(write: true) {
-            for c in changes {
+            for c in changes.reversed() {
                 guard try db.value(c.scope, c.key) == c.after else { throw failure("侧栏已有新改动，已保留现场") }
                 try db.set(c.scope, c.key, c.before)
             }
         }
     }
 
-    private final class Store {
+    final class Store {
         let handle: OpaquePointer
         init(_ url: URL, readOnly: Bool) throws {
             var ptr: OpaquePointer?
@@ -283,16 +366,21 @@ enum CodexSidebarLayout {
         }
         deinit { sqlite3_close(handle) }
         func strings(_ sql: String, _ args: [String] = []) throws -> [String] {
+            try rows(sql, args).compactMap { $0.first ?? nil }
+        }
+        func rows(_ sql: String, _ args: [String] = []) throws -> [[String?]] {
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw error() }
             defer { sqlite3_finalize(stmt) }
             for (i, arg) in args.enumerated() {
                 guard sqlite3_bind_text(stmt, Int32(i + 1), arg, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { throw error() }
             }
-            var result: [String] = []
+            var result: [[String?]] = []
             var rc = sqlite3_step(stmt)
             while rc == SQLITE_ROW {
-                if let text = sqlite3_column_text(stmt, 0) { result.append(String(cString: text)) }
+                result.append((0..<sqlite3_column_count(stmt)).map { column in
+                    sqlite3_column_text(stmt, column).map { String(cString: $0) }
+                })
                 rc = sqlite3_step(stmt)
             }
             guard rc == SQLITE_DONE else { throw error() }

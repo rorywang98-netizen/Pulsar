@@ -4796,6 +4796,35 @@ public actor TokenUsageEngine {
             merged[dateKey] = day
         }
 
+        // External usage is an independent, pre-deduplicated device/day input.
+        // Overlay it AFTER the local seed/live comparison, never into either source.
+        // Recomputing from scratch keeps incremental and full scans equivalent.
+        for imported in TokenUsageImports.load(in: appSupportURL, through: todayKey) {
+            for row in imported.modelRecords {
+                let key = MergedObsKey(client: row.client, modelId: row.modelId)
+                var day = merged[row.date] ?? MergedDay(date: row.date, activeTimeMs: 0, observations: [:])
+                if var previous = day.observations[key] {
+                    previous.totals.add(row.totals)
+                    if previous.providerId.isEmpty { previous.providerId = row.providerId }
+                    day.observations[key] = previous
+                } else {
+                    day.observations[key] = MergedObservation(
+                        client: row.client, modelId: row.modelId, providerId: row.providerId, totals: row.totals
+                    )
+                }
+                merged[row.date] = day
+            }
+            for row in imported.projectRecords {
+                let key = "\(row.date)|\(row.client.rawValue)|\(row.projectId)"
+                if var previous = projectMap[key] {
+                    previous.totals.add(row.totals)
+                    projectMap[key] = previous
+                } else {
+                    projectMap[key] = row
+                }
+            }
+        }
+
         return (merged, Array(projectMap.values))
     }
 

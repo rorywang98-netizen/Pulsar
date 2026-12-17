@@ -1241,6 +1241,9 @@ private func testCodexAndProjectSync() async {
     T.suite("Codex sidebar SQLite: account round trip, scoped recovery and rollback") {
         try verifyCodexSidebarRoundTrip()
     }
+    T.suite("Codex shared local workspace: fan-out, reverse edits, native pins and direct account changes") {
+        try verifyCodexSharedWorkspace()
+    }
     T.suite("CodexProvider.Window Classification, prolite & Config Guards") {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         // Deliberately swap slot order: primary_window is weekly (604800), secondary_window is 5h (18000)!
@@ -3823,8 +3826,8 @@ private func testPhase2RegressionSuite() async {
         T.expectEqual(AppSettings.defaultPopoverHeight, 620)
         T.expectEqual(AppSettings.defaultDashboardWidth, 520)
         T.expectEqual(AppSettings.defaultDashboardHeight, 680)
-        T.expectEqual(AppSettings.popoverWidthRange, 340...680)
-        T.expectEqual(AppSettings.popoverHeightRange, 460...920)
+        T.expectEqual(AppSettings.popoverWidthRange.lowerBound, 320)
+        T.expectEqual(AppSettings.popoverHeightRange.lowerBound, 360)
         T.expectEqual(AppSettings.dashboardWidthRange, 380...1100)
         T.expectEqual(AppSettings.dashboardHeightRange, 460...1100)
 
@@ -3850,8 +3853,8 @@ private func testPhase2RegressionSuite() async {
         { "popoverWidth": 120, "popoverHeight": 200, "dashboardWidth": 150, "dashboardHeight": 100 }
         """
         let clampedLow = try JSONDecoder().decode(AppSettings.self, from: Data(tooSmallJSON.utf8))
-        T.expectEqual(clampedLow.popoverWidth, 340)
-        T.expectEqual(clampedLow.popoverHeight, 460)
+        T.expectEqual(clampedLow.popoverWidth, 320)
+        T.expectEqual(clampedLow.popoverHeight, 360)
         T.expectEqual(clampedLow.dashboardWidth, 380)
         T.expectEqual(clampedLow.dashboardHeight, 460)
 
@@ -3859,8 +3862,8 @@ private func testPhase2RegressionSuite() async {
         { "popoverWidth": 2000, "popoverHeight": 3000, "dashboardWidth": 5000, "dashboardHeight": 4000 }
         """
         let clampedHigh = try JSONDecoder().decode(AppSettings.self, from: Data(tooLargeJSON.utf8))
-        T.expectEqual(clampedHigh.popoverWidth, 680)
-        T.expectEqual(clampedHigh.popoverHeight, 920)
+        T.expectEqual(clampedHigh.popoverWidth, 2000)
+        T.expectEqual(clampedHigh.popoverHeight, 3000)
         T.expectEqual(clampedHigh.dashboardWidth, 1100)
         T.expectEqual(clampedHigh.dashboardHeight, 1100)
 
@@ -3918,7 +3921,7 @@ private func testPhase2RegressionSuite() async {
         }
         let persisted1 = try RegistryData.load(from: regURL)
         T.expectEqual(persisted1.settings.popoverWidth, 520)
-        T.expectEqual(persisted1.settings.popoverHeight, 920, "popoverHeight must clamp to 920")
+        T.expectEqual(persisted1.settings.popoverHeight, 1200, "stored size survives display clipping")
         T.expectEqual(persisted1.settings.dashboardWidth, 380, "dashboardWidth must clamp to 380")
         T.expectEqual(persisted1.settings.dashboardHeight, 900)
 
@@ -4623,7 +4626,7 @@ private func testV110RegressionSuite() async {
     T.suite("V110.PulsarBrandIconsAndBundleAssets") {
         ProviderBrandIcon.clearCache()
 
-        T.expectEqual(AppStore.appVersion, "1.6.1", "AppStore.appVersion must match v1.6.1")
+        T.expectEqual(AppStore.appVersion, "1.8.0", "AppStore.appVersion must match v1.8.0")
 
         // pulsarAppImage() full-color cached loader
         guard let appImg1 = ProviderBrandIcon.pulsarAppImage(),
@@ -8202,7 +8205,7 @@ private func writeSyntheticGenMetadataDB(
 private func testV130RegressionSuite() async {
     // 20.1 QuotaHistoryStore: 0600 atomic persistence, dedup vs 15m heartbeat, 7-day pruning, reset-jump exclusion, hourly peak burn math (`20:00–21:00 -24%`) & AppStore integration
     await T.asyncSuite("V130.QuotaHistoryStorePersistenceAndBurnAnalysis") {
-        T.expectEqual(AppStore.appVersion, "1.6.1", "AppStore.appVersion must be 1.6.1")
+        T.expectEqual(AppStore.appVersion, "1.8.0", "AppStore.appVersion must be 1.8.0")
 
         let dir = try makeTempDir(prefix: "pulsar-v130-history")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -8763,7 +8766,7 @@ private func testV130RegressionSuite() async {
 private func testV140RegressionSuite() async {
     // 21.1 ProviderID, Default Adapters, Brand Icon & Backward-Compatible v1.3.0 -> v1.4.0 Upgrade Migration
     await T.asyncSuite("V140.ProviderMetadataAndUpgradeMigration") {
-        T.expectEqual(AppStore.appVersion, "1.6.1", "AppStore.appVersion must be 1.6.1")
+        T.expectEqual(AppStore.appVersion, "1.8.0", "AppStore.appVersion must be 1.8.0")
         T.expectEqual(
             ProviderID.allCases,
             [.antigravity, .codex, .claude, .grok, .cursor, .kimi, .deepseek],
@@ -10498,12 +10501,27 @@ Task {
     await testV150RegressionSuite()
     await T.asyncSuite("V160.TimestampFormatsAndDemandDrivenSampling") {
         verifyPulsarPresentation { T.expect($0, $1) }
+        runCodexPlanRegressionTests { T.expect($0, $1) }
+        runTokenDailyTrendRegressionTests { T.expect($0, $1) }
+        verifyPulsarDashboard { T.expect($0, $1) }
         await verifyTokenModelSpeedLayout { T.expect($0, $1) }
         await verifySharedTimestampFormats { T.expect($0, $1) }
         try await verifyDemandDrivenSampling { T.expect($0, $1) }
     }
+    await T.asyncSuite("Pulsar.AppearanceAccountOrderAndAvatars") {
+        verifyPulsarTheme { T.expect($0, $1) }
+        await verifyAccountOrderRegression { T.expect($0, $1) }
+        verifyAccountCardSizeRegression { T.expect($0, $1) }
+        verifyPopoverSizingRegression { T.expect($0, $1) }
+        verifyCodexAvatarRegression { T.expect($0, $1) }
+        await verifyCodexAvatarCacheRegression { T.expect($0, $1) }
+    }
     await T.asyncSuite("TokenUsageEngine.V4RecoveryAndStreamingBoundaries") {
         try await verifyTokenScanCacheRecovery { T.expect($0, $1) }
+    }
+
+    await T.asyncSuite("V180.CodexDeviceCodeLogin") {
+        await verifyCodexDeviceLoginRegression { T.expect($0, $1) }
     }
 
     print("Results: \(T.passed) assertions passed, \(T.failed) failed.")

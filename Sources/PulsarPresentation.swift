@@ -37,7 +37,7 @@ enum PulsarPrivacy {
 }
 
 enum PulsarSettingsPane: Hashable {
-    case general, providers, migration
+    case general, menuBar, layout, providers, migration
 }
 
 @MainActor

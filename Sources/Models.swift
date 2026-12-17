@@ -1520,11 +1520,11 @@ public enum DashboardTokenCard: String, Codable, CaseIterable, Identifiable, Has
 
     public var title: String {
         switch self {
-        case .kpiGrid: return "核心 KPI 指标卡"
+        case .kpiGrid: return "用量总览"
         case .liveSpeed: return "实时与近期模型速度"
         case .heatmap: return "近 16 周活跃热力图"
         case .dailyTrend: return "每日趋势图"
-        case .deepBreakdown: return "深度明细排行表"
+        case .deepBreakdown: return "模型与项目排行"
         }
     }
 
@@ -1532,11 +1532,11 @@ public enum DashboardTokenCard: String, Codable, CaseIterable, Identifiable, Has
 
     public var subtitle: String {
         switch self {
-        case .kpiGrid: return "核心总量、估算费用、缓存命中率与活跃天数"
-        case .liveSpeed: return "实时 tok/s 脉冲与近期模型速度分布"
+        case .kpiGrid: return "总量、API 估值、缓存命中、消息数与用量构成"
+        case .liveSpeed: return "全端 60 秒输出和近 7 天各模型速度"
         case .heatmap: return "近 16 周每日活跃格子与强度图例"
-        case .dailyTrend: return "每日 Token 消耗与费用趋势柱图"
-        case .deepBreakdown: return "模型排行与项目明细（含占比进度条）"
+        case .dailyTrend: return "按日查看总量、输出或 API 估值"
+        case .deepBreakdown: return "搜索模型或项目，按用量、估值或消息数排序"
         }
     }
 
@@ -1730,8 +1730,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public static let defaultDashboardWidth: Double = 520
     public static let defaultDashboardHeight: Double = 680
 
-    public static let popoverWidthRange: ClosedRange<Double> = 340...680
-    public static let popoverHeightRange: ClosedRange<Double> = 460...920
+    // Persist the requested size across display changes. Only the presentation
+    // layer knows the status item's available screen area.
+    public static let popoverWidthRange: ClosedRange<Double> = 320...Double.greatestFiniteMagnitude
+    public static let popoverHeightRange: ClosedRange<Double> = 360...Double.greatestFiniteMagnitude
     public static let dashboardWidthRange: ClosedRange<Double> = 380...1100
     public static let dashboardHeightRange: ClosedRange<Double> = 460...1100
 
@@ -2243,6 +2245,7 @@ public struct CodexAuthIdentity: Equatable, Sendable {
     public let email: String
     public let displayName: String
     public let plan: PlanInfo?
+    public let avatarURL: String?
 
     public init(
         canonicalAccountId: String,
@@ -2250,7 +2253,8 @@ public struct CodexAuthIdentity: Equatable, Sendable {
         chatgptAccountId: String,
         email: String,
         displayName: String,
-        plan: PlanInfo?
+        plan: PlanInfo?,
+        avatarURL: String? = nil
     ) {
         self.canonicalAccountId = canonicalAccountId
         self.userId = userId
@@ -2258,6 +2262,7 @@ public struct CodexAuthIdentity: Equatable, Sendable {
         self.email = email
         self.displayName = displayName
         self.plan = plan
+        self.avatarURL = CodexAvatar.trustedURL(avatarURL)
     }
 }
 
@@ -2504,6 +2509,8 @@ public enum Formatters {
         let name = (claims["name"] as? String) ?? email
         let planRaw = authClaims["chatgpt_plan_type"] as? String
         let plan = PlanInfo.normalized(kindRaw: planRaw, name: planRaw)
+        let profileAccountId = authClaims["chatgpt_account_id"] as? String
+        let matchesProfile = profileAccountId == nil || profileAccountId == chatgptAccountId
 
         return CodexAuthIdentity(
             canonicalAccountId: "codex:\(userId):\(chatgptAccountId)",
@@ -2511,7 +2518,8 @@ public enum Formatters {
             chatgptAccountId: chatgptAccountId,
             email: email,
             displayName: name.isEmpty ? email : name,
-            plan: plan
+            plan: plan,
+            avatarURL: matchesProfile ? CodexAvatar.picture(in: claims) : nil
         )
     }
 

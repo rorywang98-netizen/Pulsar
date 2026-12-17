@@ -1,5 +1,5 @@
 #!/usr/bin/swift
-// From repo root: swift scripts/generate_pulsar_icon.swift [Assets directory]
+// From rory-orbit: swift scripts/generate_pulsar_icon.swift [Assets directory]
 import CoreGraphics
 import Foundation
 import ImageIO

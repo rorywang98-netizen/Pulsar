@@ -50,6 +50,9 @@ func verifyDemandDrivenSampling(_ expect: (Bool, String) -> Void) async throws {
         tokenUsageEngine: TokenUsageEngine(homeDirectoryURL: root, appSupportURL: support, legacyTokenMonitorDirURL: unused),
         accountPoolExporter: AccountPoolExporter(appSupportURL: support), persistAccountPoolExport: false
     )
+    let clock = Date()
+    expect(store.relativeTimeAgoString(since: clock.addingTimeInterval(-55), now: clock) == "刚刚", "Partial minutes do not display zero minutes")
+    expect(store.relativeTimeAgoString(since: clock.addingTimeInterval(-60), now: clock) == "1 分钟前", "First complete minute displays normally")
     func waitFor(_ predicate: () -> Bool) async -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         while !predicate(), ProcessInfo.processInfo.systemUptime < deadline {
@@ -114,6 +117,8 @@ func verifyDemandDrivenSampling(_ expect: (Bool, String) -> Void) async throws {
             snapshot.heatmap112Days = []
             store.tokenUsage = snapshot
             expect(store.tokenUsageSummary(for: .preset(.today))?.totals.totalTokens == value, "Summary cache follows replacement snapshots")
+            expect(store.tokenTrend(for: .preset(.today), client: nil).last?.totals.totalTokens == value, "Trend cache follows replacement snapshots")
+            expect(store.tokenTrend(for: .preset(.today), client: .claude).last?.totals.totalTokens == 0, "Trend cache tracks the selected client")
             expect(store.tokenUsageHeatmap(clientFilter: nil).first?.totals.totalTokens == value, "Heatmap cache follows replacement snapshots")
         }
     }

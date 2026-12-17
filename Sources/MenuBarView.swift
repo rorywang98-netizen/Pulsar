@@ -78,35 +78,25 @@ enum OrbitTheme {
 
 // MARK: - Popover Interactive Resize Primitives
 
-private enum PopoverResizeEdge: Equatable {
-    case left
-    case right
-    case bottom
-    case bottomLeft
-    case bottomRight
+// On a very small virtual display, keep the full layout reachable while
+// leaving the resize handles and size pill attached to the viewport.
+private struct PopoverViewport: ViewModifier {
+    let size: CGSize
 
-    var adjustsWidth: Bool {
-        switch self {
-        case .left, .right, .bottomLeft, .bottomRight: return true
-        case .bottom: return false
+    func body(content: Content) -> some View {
+        let width = max(size.width, AppSettings.popoverWidthRange.lowerBound)
+        let height = max(size.height, AppSettings.popoverHeightRange.lowerBound)
+        if width > size.width || height > size.height {
+            ScrollView([.horizontal, .vertical]) {
+                content.frame(width: width, height: height)
+            }
+        } else {
+            content
         }
     }
+}
 
-    var adjustsHeight: Bool {
-        switch self {
-        case .bottom, .bottomLeft, .bottomRight: return true
-        case .left, .right: return false
-        }
-    }
-
-    var widthSign: CGFloat {
-        switch self {
-        case .left, .bottomLeft: return -1
-        case .right, .bottomRight: return 1
-        case .bottom: return 0
-        }
-    }
-
+private extension PopoverResizeEdge {
     @MainActor
     var cursor: NSCursor {
         switch self {
@@ -207,10 +197,10 @@ public struct MenuBarView: View {
     public var onOpenDashboard: (() -> Void)?
     public var onQuit: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(PulsarTheme.preferenceKey) private var selectedTheme = PulsarTheme.initial
+    private var colorScheme: ColorScheme { selectedTheme.scheme }
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
     @AppStorage(PulsarPrivacy.preferenceKey) private var masksAccountEmails = true
-    @Namespace private var agPoolPillNamespace
 
     @State private var confirmRemoveAccountId: String? = nil
     @State private var showInlineAPIKeyEditor: Bool = false
@@ -222,6 +212,9 @@ public struct MenuBarView: View {
     @State private var recentlyCopiedClaudeAccountId: String? = nil
     @State private var refreshSpinAngle: Double = 0
     @State private var showQuotaCustomizePopover: Bool = false
+    @StateObject private var accountOrder = AccountCardOrder()
+    @AppStorage(AccountCardSize.key) private var accountCardScale = AccountCardSize.standard
+    private var cardSize: AccountCardSize { AccountCardSize(accountCardScale) }
     @State private var expandedAccountDetails: Set<String> = []
     @State private var expandedCurveAccountKeys: Set<String> = []
     @State private var selectedCurveRange: QuotaHistoryRange = .hours24
@@ -230,7 +223,7 @@ public struct MenuBarView: View {
     @State private var activeResizeEdge: PopoverResizeEdge? = nil
     @State private var hoveredResizeEdge: PopoverResizeEdge? = nil
     @State private var resizeStartMouse: NSPoint? = nil
-    @State private var resizeStartSize: CGSize? = nil
+    @State private var resizeStartSize: CGSize? = nil  // requested size before this gesture
     @State private var didApplyResizeCursor: Bool = false
     @State private var showTransientSizePill: Bool = false
     @State private var transientSizePillTask: Task<Void, Never>? = nil
@@ -270,25 +263,8 @@ public struct MenuBarView: View {
         settings.accountCardConfig
     }
 
-    private var popoverWidth: CGFloat {
-        CGFloat(
-            AppSettings.clamp(
-                settings.popoverWidth,
-                to: AppSettings.popoverWidthRange,
-                fallback: AppSettings.defaultPopoverWidth
-            )
-        )
-    }
-
-    private var popoverHeight: CGFloat {
-        CGFloat(
-            AppSettings.clamp(
-                settings.popoverHeight,
-                to: AppSettings.popoverHeightRange,
-                fallback: AppSettings.defaultPopoverHeight
-            )
-        )
-    }
+    private var popoverWidth: CGFloat { store.visiblePopoverSize.width }
+    private var popoverHeight: CGFloat { store.visiblePopoverSize.height }
 
     private var isNarrowLayout: Bool {
         popoverWidth < 370
@@ -350,8 +326,6 @@ public struct MenuBarView: View {
 
     public var body: some View {
         ZStack {
-            OrbitLiquidGlassBackdrop(style: .regular)
-
             VStack(spacing: 0) {
                 headerBar
 
@@ -363,9 +337,6 @@ public struct MenuBarView: View {
                 }
 
                 popoverTabSwitcherBar
-                    .padding(.horizontal, isNarrowLayout ? 10 : 12)
-                    .padding(.top, 1)
-                    .padding(.bottom, 3)
 
                 Group {
                     if store.selectedPopoverTab == .quota {
@@ -382,6 +353,7 @@ public struct MenuBarView: View {
             }
             .animation(OrbitMotion.snappy, value: shouldDisplayUpdateBanner)
             .animation(OrbitMotion.snappy, value: store.updatePhase)
+            .modifier(PopoverViewport(size: store.visiblePopoverSize))
 
             if activeResizeEdge != nil || showTransientSizePill {
                 VStack {
@@ -420,7 +392,9 @@ public struct MenuBarView: View {
         }
         .animation(OrbitMotion.hover, value: activeResizeEdge != nil || showTransientSizePill)
         .frame(width: popoverWidth, height: popoverHeight)
+        .pulsarCanvas()
         .onChange(of: selectedProvider) { _ in
+            accountOrder.motion.cancel()
             confirmRemoveAccountId = nil
             showInlineAPIKeyEditor = false
             inlineAPIKeyDraft = ""
@@ -434,6 +408,7 @@ public struct MenuBarView: View {
             syncResizeCursor(for: newEdge)
         }
         .onDisappear {
+            accountOrder.motion.cancel()
             cleanupResizeStateOnDisappear()
         }
     }
@@ -445,10 +420,9 @@ public struct MenuBarView: View {
         return VStack(spacing: 0) {
             providerSwitcherStrip
                 .padding(.horizontal, horizontalInset)
-                .padding(.top, 4)
-                .padding(.bottom, 4)
+                .padding(.top, 8)
+                .padding(.bottom, 3)
 
-            glassHairlineDivider
             quotaStatusToolbar
                 .padding(.horizontal, scrollInset)
                 .padding(.bottom, 4)
@@ -494,20 +468,24 @@ public struct MenuBarView: View {
             }
 
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: isCompactCards ? 4 : 6) {
+                VStack(spacing: isCompactCards ? 5 : 8) {
                     if selectedProvider.supportsMultiAccount {
                         switchableProviderContent(for: selectedProvider)
                     } else {
                         singleProviderContent(for: selectedProvider)
                     }
+                    providerUsageShortcut(for: selectedProvider)
                 }
                 .id(selectedProvider)
                 .transition(OrbitMotion.panelTransition)
                 .padding(.horizontal, scrollInset)
-                .padding(.top, 1)
-                .padding(.bottom, 6)
+                .padding(.top, 3)
+                .padding(.bottom, 8)
+                .background(AccountScrollMarker(motion: accountOrder.motion))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { accountOrder.motion.viewport = $0 }
+            .onDisappear { accountOrder.motion.cancel() }
             .clipped()
             .animation(OrbitMotion.snappy, value: selectedProvider)
             .animation(OrbitMotion.snappy, value: showInlineClaudeProfileCreator)
@@ -522,33 +500,33 @@ public struct MenuBarView: View {
         .animation(OrbitMotion.snappy, value: store.effectiveAntigravityPool())
     }
 
-    // MARK: - Top Dual-Tab Switcher (Liquid Glass Full-Width Segmented Capsule)
+    // MARK: - Primary navigation
 
     private var popoverTabSwitcherBar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 8) {
             ForEach(PopoverTab.allCases) { tab in
                 let selected = tab == store.selectedPopoverTab
                 Button { store.selectPopoverTab(tab) } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab.symbolName)
+                    HStack(spacing: 6) {
+                        Image(systemName: tab.symbolName).font(.system(size: 12))
                         Text(tab.displayName)
                     }
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                    .foregroundColor(selected ? .primary : glassSecondaryInk)
-                    .frame(maxWidth: .infinity, minHeight: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(selected ? (colorScheme == .dark ? Color.white.opacity(0.17) : Color.white.opacity(0.85)) : .clear)
-                    )
+                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? PulsarInk.blue : PulsarInk.muted)
+                    .frame(maxWidth: .infinity, minHeight: 31)
                     .contentShape(Rectangle())
+                    .overlay(alignment: .bottom) {
+                        if selected {
+                            Capsule().fill(PulsarInk.blue).frame(height: 2)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.17), lineWidth: 0.6))
+        .padding(.horizontal, 11)
+        .background(alignment: .bottom) { PulsarInk.line.frame(height: 0.6) }
         .onMoveCommand { direction in
             switch direction {
             case .left: store.selectPopoverTab(.quota)
@@ -573,15 +551,17 @@ public struct MenuBarView: View {
 
     private var headerBar: some View {
         HStack(spacing: 7) {
-            PulsarBrandIconView(size: 29, showGlowShadow: false)
+            PulsarBrandIconView(size: 28, showGlowShadow: false)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
-                    Text("Pulsar").font(.system(size: 17, weight: .bold))
+                    Text("Pulsar").font(.system(size: 16.5, weight: .bold)).foregroundStyle(PulsarInk.ink)
                     headerUpdatePill
                 }
                 HStack(spacing: 4) {
                     Circle().fill(headerStatusDotColor).frame(width: 5, height: 5)
-                    Text(displayed(headerStatusSubtitle)).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(displayed(headerStatusSubtitle))
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.87).help(displayed(headerStatusSubtitle))
                 }
             }
             Spacer(minLength: 2)
@@ -593,8 +573,8 @@ public struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .disabled(isHeaderRefreshBusy)
-            .help("刷新当前页面")
-            .accessibilityLabel("刷新当前页面")
+            .help(store.selectedPopoverTab == .tokenUsage ? "增量扫描本地日志" : "刷新全部服务")
+            .accessibilityLabel(store.selectedPopoverTab == .tokenUsage ? "增量扫描本地日志" : "刷新全部服务")
             toolbarButton("gearshape", "偏好设置") { showSettings(.general) }
             Menu {
                 Toggle("邮箱打码", isOn: $masksAccountEmails)
@@ -1225,6 +1205,12 @@ public struct MenuBarView: View {
             }
             return Color(nsColor: .systemGreen)
         }
+        if store.refreshingProviders.contains(selectedProvider) { return PulsarInk.blue }
+        if let status = store.primarySnapshot(for: selectedProvider)?.status {
+            if status.isStale || status.isError { return PulsarPalette.warning }
+            if status.isReady { return PulsarInk.positive }
+            if case .unconfigured = status { return .secondary }
+        }
         if selectedProvider == .claude {
             let claudeAccounts = store.accounts(for: .claude)
             let hasReady = claudeAccounts.contains {
@@ -1266,21 +1252,21 @@ public struct MenuBarView: View {
     private var headerStatusSubtitle: String {
         if store.selectedPopoverTab == .tokenUsage {
             if store.isScanningTokenUsage {
-                return "正在扫描本地日志..."
+                return "正在扫描本地日志…"
             }
             if let scannedAt = store.tokenUsage?.lastScannedAt {
-                return "纯本地只读 · \(store.relativeTimeAgoString(since: scannedAt))扫描"
+                return "用量扫描 · \(store.relativeTimeAgoString(since: scannedAt))"
             }
-            return "纯本地只读 · 零 Claude 联网"
+            return "等待本机扫描"
         }
         let stateLabel: String
         if selectedProvider == .claude {
             let count = store.accounts(for: .claude).count
             let procCount = store.clientStatuses[.claude]?.runningProcesses.count ?? 0
             if procCount > 0 {
-                stateLabel = "Claude CLI · 本地被动 · \(count) 账号 · \(procCount) 进程"
+                stateLabel = "Claude CLI · \(count) 个配置 · \(procCount) 个进程"
             } else {
-                stateLabel = "Claude CLI · 本地被动 · \(count) 账号"
+                stateLabel = "Claude CLI · \(count) 个配置"
             }
         } else if selectedProvider.supportsClientControl {
             let running = store.clientStatuses[selectedProvider]?.isRunning ?? false
@@ -1297,14 +1283,24 @@ public struct MenuBarView: View {
             stateLabel = "待刷新"
         }
 
-        if let lastRefreshedAt = store.lastRefreshedAt {
-            let ago = store.relativeTimeAgoString(since: lastRefreshedAt)
-            return "\(stateLabel) · \(ago)更新"
+        if store.refreshingProviders.contains(selectedProvider) { return "正在刷新 \(selectedProvider.displayName)…" }
+        if let status = store.primarySnapshot(for: selectedProvider)?.status {
+            switch status {
+            case .failed: return "\(selectedProvider.displayName) · 刷新失败"
+            case .reauthRequired: return "\(selectedProvider.displayName) · 需登录"
+            case .unconfigured: return "\(selectedProvider.displayName) · 待配置"
+            case .ready, .loading: break
+            }
+        }
+        if let status = store.primarySnapshot(for: selectedProvider)?.status, let fetched = status.fetchedAt {
+            let ago = store.relativeTimeAgoString(since: fetched)
+            let service = popoverWidth < 340 ? selectedProvider.shortName : selectedProvider.displayName
+            return status.isStale ? "缓存数据 · \(ago)" : "\(service) · \(ago)更新"
         }
         return stateLabel
     }
 
-    // MARK: - Provider Switcher Strip (Balanced Adaptive Rows across 340pt–680pt)
+    // MARK: - Provider Switcher Strip (Balanced Adaptive Rows)
 
     /// Partitions enabled providers into balanced full-width rows (e.g. 7 providers -> [3, 2, 2] at 390pt,
     /// [4, 3] at >= 510pt, [2, 2, 2, 1] at 340pt) with zero dangling half-empty grid columns.
@@ -1335,83 +1331,104 @@ public struct MenuBarView: View {
             ForEach(store.enabledProvidersOrdered) { provider in
                 let isSelected = provider == selectedProvider
                 let badge = pillMetricBadge(for: provider)
-                let fullLabel = "\(provider.displayName)，\(badge.text)"
-                Button {
-                    store.selectProvider(provider)
-                } label: {
-                    VStack(spacing: 1) {
-                        ProviderBrandIconView(provider: provider, size: 16, renderingAccent: .primary)
-                        Text(provider == .antigravity ? "AGY" : provider.displayName)
-                            .font(.system(size: 9, weight: .medium))
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                        Text(displayed(badge.text))
-                            .font(.system(size: 10, weight: .semibold)).monospacedDigit()
-                            .foregroundColor(badge.color).lineLimit(1).minimumScaleFactor(0.72)
+                let title = provider == .antigravity ? "AGY" : provider.displayName
+                let status = store.primarySnapshot(for: provider)?.status
+                let label = displayed("\(provider.displayName) · \(badge.text)" + (status?.isStale == true ? " · 缓存待更新" : ""))
+                Button { store.selectProvider(provider) } label: {
+                    VStack(spacing: 2) {
+                        ProviderBrandIconView(provider: provider, size: 16, renderingAccent: PulsarInk.ink)
+                        Text(title)
+                            .font(.system(size: isNarrowLayout ? 9 : 10, weight: .medium))
+                            .foregroundStyle(isSelected ? PulsarInk.blue : PulsarInk.muted)
+                            .lineLimit(1).minimumScaleFactor(0.78)
+                        Text(verbatim: displayed(badge.text))
+                            .font(.system(size: isNarrowLayout ? 10.5 : 11, weight: .semibold))
+                            .monospacedDigit().foregroundColor(badge.color)
+                            .lineLimit(1).minimumScaleFactor(0.7)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(isSelected ? Color.accentColor.opacity(0.12) : .clear))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(isSelected ? Color.accentColor.opacity(0.42) : .clear, lineWidth: 0.7))
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 8).fill(PulsarInk.blue.opacity(0.09))
+                            RoundedRectangle(cornerRadius: 8).strokeBorder(PulsarInk.blue.opacity(0.32), lineWidth: 0.8)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(displayed(fullLabel)).accessibilityLabel(displayed(fullLabel))
+                .help(label).accessibilityLabel(label)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
+        .padding(3)
+        .pulsarSurface()
     }
 
     private func pillMetricBadge(for provider: ProviderID) -> (text: String, color: Color) {
         let info = store.pillBadgeInfo(for: provider)
         if info.isError {
-            return (info.text, Color(nsColor: .systemRed))
+            if case .reauthRequired = store.primarySnapshot(for: provider)?.status {
+                return ("需登录", PulsarPalette.warning)
+            }
+            return ("异常", Color(nsColor: .systemRed))
         }
         if info.isUnconfigured {
-            return (info.text, Color(nsColor: .systemOrange))
+            return ("未配置", PulsarPalette.warning)
         }
         guard info.isReady else {
-            return (info.text, .secondary)
+            return (info.text == "--" ? "—" : "…", PulsarInk.muted)
+        }
+        if store.primarySnapshot(for: provider)?.status.isStale == true {
+            return ("待更新", PulsarPalette.warning)
         }
         if let remPct = info.remainingPercent {
-            let color = remPct / 100 <= warnThreshold ? PulsarPalette.warning : (provider == selectedProvider ? Color.accentColor : Color.primary)
+            let color = remPct / 100 <= warnThreshold ? PulsarPalette.warning : (provider == selectedProvider ? PulsarInk.blue : PulsarInk.ink)
             return (info.text, color)
         }
         if let isPositive = info.isBalancePositive {
             let color = isPositive
-                ? (provider == selectedProvider ? Color.accentColor : Color.primary)
+                ? (provider == selectedProvider ? PulsarInk.blue : PulsarInk.ink)
                 : PulsarPalette.warning
             return (info.text, color)
         }
-        return (info.text, .primary)
+        return (info.text == "OK" ? "—" : info.text, PulsarInk.ink)
     }
 
     // MARK: - Quota Status & Quick Customize Toolbar
 
     private var quotaStatusToolbar: some View {
-        let runtime = store.clientStatuses[selectedProvider]
-        let title = selectedProvider.displayName + (selectedProvider.supportsMultiAccount ? " 账号" : "")
+        let provider = selectedProvider
+        let count = store.accounts(for: provider).count
+        let status = store.clientStatuses[provider]
+        let label = provider == .claude ? "Claude CLI" : provider.displayName
         return HStack(spacing: 6) {
-            Text(title).font(.system(size: 16, weight: .semibold)).lineLimit(1)
-            if selectedProvider.supportsMultiAccount {
-                Text(String(store.accounts(for: selectedProvider).count))
-                    .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
+            Text(label).font(.system(size: 15, weight: .bold)).foregroundStyle(PulsarInk.ink)
+            if provider.supportsMultiAccount {
+                Text(provider == .claude ? "\(count) 个配置" : "\(count) 个账号")
+                    .font(.system(size: 10.5)).foregroundStyle(PulsarInk.muted)
+            } else if let plan = store.primarySnapshot(for: provider)?.plan ?? store.primaryAccount(for: provider)?.plan,
+                      plan.kind != .unknown {
+                planBadge(plan, provider: provider, onDark: false)
             }
             Spacer(minLength: 3)
-            if selectedProvider == .claude {
-                Text("本地被动").font(.caption).foregroundStyle(.secondary)
-            } else if selectedProvider.supportsClientControl {
-                let running = runtime?.isRunning == true
-                Circle().fill(running ? Color(nsColor: .systemGreen) : Color.secondary).frame(width: 5, height: 5)
-                Text(running ? ((runtime?.runningProcesses.count ?? 0) > 0 ? "\(runtime?.runningProcesses.count ?? 0) 个进程" : "运行中") : "未运行")
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                    .help(displayed(runtime?.installedApps.joined(separator: " / ") ?? "客户端"))
-            }
-            toolbarButton("slider.horizontal.3","自定义额度视图") { showQuotaCustomizePopover.toggle() }
-                .popover(isPresented: $showQuotaCustomizePopover, arrowEdge: .bottom) {
-                    quotaCustomizePopoverView
+            if provider.supportsClientControl {
+                let running = status?.isRunning == true
+                let text = status == nil ? "待检测" : (running ? "运行中" : "未运行")
+                HStack(spacing: 4) {
+                    Circle().fill(running ? PulsarInk.positive : PulsarInk.muted).frame(width: 5, height: 5)
+                    Text(text).font(.system(size: 10.5)).foregroundStyle(PulsarInk.muted)
                 }
+                .help(displayed((status?.installedApps.joined(separator: " / ") ?? provider.displayName) +
+                                " · \(status?.runningProcesses.count ?? 0) 个进程"))
+            } else if provider == .claude {
+                claudePassiveSafetyPill
+            }
+            toolbarButton("slider.horizontal.3", "自定义额度视图") { showQuotaCustomizePopover.toggle() }
+                .popover(isPresented: $showQuotaCustomizePopover, arrowEdge: .bottom) { quotaCustomizePopoverView }
         }
-        .padding(.top, 3)
+        .lineLimit(1)
+        .padding(.leading, 2)
     }
 
     private func agPoolGridLabel(_ pool: AntigravityPoolPreference) -> String {
@@ -1443,407 +1460,154 @@ public struct MenuBarView: View {
 
     private var antigravityPoolFilterBar: some View {
         let activePool = store.effectiveAntigravityPool()
-        let isDark = (colorScheme == .dark)
-
-        return HStack(spacing: isNarrowLayout ? 5 : 7) {
-            HStack(spacing: 3) {
-                if !isNarrowLayout {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(.secondary)
+        return HStack(spacing: 3) {
+            ForEach(AntigravityPoolPreference.allCases) { pool in
+                let selected = pool == activePool
+                Button { store.setAntigravityPool(pool) } label: {
+                    Text(pool == .autoLowest ? "最低余量" : agPoolFilterChipLabel(pool))
+                        .font(.system(size: isNarrowLayout ? 10 : 11, weight: selected ? .semibold : .medium))
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .foregroundStyle(selected ? PulsarInk.blue : PulsarInk.muted)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(selected ? PulsarInk.blue.opacity(0.1) : Color.clear))
+                        .contentShape(Rectangle())
                 }
-                Text("追踪池")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-
-            OrbitGlassContainer(spacing: 2) {
-                HStack(spacing: 2) {
-                    ForEach(AntigravityPoolPreference.allCases) { pool in
-                        let isSelected = (activePool == pool)
-                        Button {
-                            withAnimation(OrbitMotion.pill) {
-                                store.setAntigravityPool(pool)
-                            }
-                        } label: {
-                            Text(agPoolFilterChipLabel(pool))
-                                .font(.system(
-                                    size: isNarrowLayout ? 10 : 10.5,
-                                    weight: isSelected ? .semibold : .medium
-                                ))
-                                .foregroundColor(
-                                    isSelected
-                                        ? (isDark ? Color.white : Color.accentColor)
-                                        : glassSecondaryInk
-                                )
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, isNarrowLayout ? 6 : 8)
-                                .padding(.vertical, 3.5)
-                                .frame(maxWidth: .infinity)
-                                .contentShape(Capsule())
-                                .background {
-                                    if isSelected {
-                                        Capsule()
-                                            .fill(
-                                                LinearGradient(
-                                                    colors: isDark
-                                                        ? [Color.accentColor.opacity(0.36), Color.accentColor.opacity(0.22)]
-                                                        : [Color.white.opacity(0.95), Color.accentColor.opacity(0.12)],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                            )
-                                            .overlay(
-                                                Capsule()
-                                                    .strokeBorder(
-                                                        Color.accentColor.opacity(isDark ? 0.62 : 0.45),
-                                                        lineWidth: 0.75
-                                                    )
-                                            )
-                                            .shadow(
-                                                color: Color.black.opacity(isDark ? 0.24 : 0.07),
-                                                radius: 1.8,
-                                                y: 0.8
-                                            )
-                                            .matchedGeometryEffect(id: "activeAgPoolPill", in: agPoolPillNamespace)
-                                    }
-                                }
-                        }
-                        .orbitInteractiveButton(pressedScale: 0.96, hoverTint: nil, cornerRadius: 99)
-                        .help("追踪 \(agPoolGridLabel(pool))：同步作用于顶部状态栏、AGY 胶囊、预警色与「最多」角标")
-                    }
-                }
-                .padding(2)
-                .background(Capsule().fill(glassControlTintFill))
-                .overlay(Capsule().strokeBorder(glassControlSpecularBorder, lineWidth: 0.6))
-                .orbitGlassCapsule(interactive: false)
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("追踪 \(agPoolGridLabel(pool))，联动菜单栏、低额度提醒和账号排序")
             }
         }
-        .padding(.horizontal, 1)
+        .padding(2).pulsarSurface(radius: 8)
     }
 
     var quotaCustomizePopoverView: some View {
         let cfg = accountCardConfig
-        let activeAgPool = store.effectiveAntigravityPool()
-        let isSingleAgPoolSelected = (activeAgPool != .autoLowest)
-        let currentW = Int(settings.popoverWidth.rounded())
-        let currentH = Int(settings.popoverHeight.rounded())
-
-        return VStack(alignment: .leading, spacing: 8.5) {
-            HStack(spacing: 6) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                Text("自定义额度视图")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(.primary)
+        let activePool = store.effectiveAntigravityPool()
+        let pairs = [GridItem(.flexible(), spacing: 12), GridItem(.flexible())]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                PulsarSectionLabel(title: "自定义额度视图", symbol: "slider.horizontal.3")
                 Spacer()
-                Text("\(currentW) × \(currentH)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.06))
-                    .clipShape(Capsule())
+                Text("\(Int(popoverWidth)) × \(Int(popoverHeight))")
+                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(PulsarInk.muted)
             }
-
-            Divider().opacity(0.45)
-
-            // 1. Pill quota window mode
-            VStack(alignment: .leading, spacing: 5) {
-                Text("顶部胶囊额度口径")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
-
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 5),
-                        GridItem(.flexible(), spacing: 5),
-                    ],
-                    spacing: 5
-                ) {
+            PulsarAppearanceControls()
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                optionsTitle("顶部服务栏额度")
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
                     ForEach(MenuBarQuotaWindow.allCases) { mode in
-                        let isSelected = (cfg.pillQuotaWindow == mode)
-                        Button {
-                            withAnimation(OrbitMotion.snappy) {
-                                store.updateAccountCardConfig { $0.pillQuotaWindow = mode }
-                            }
-                        } label: {
-                            Text(mode.displayName)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .foregroundColor(isSelected ? .accentColor : .primary.opacity(0.85))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                        .fill(
-                                            isSelected
-                                                ? Color.accentColor.opacity(0.15)
-                                                : Color.primary.opacity(0.05)
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                        .stroke(
-                                            isSelected
-                                                ? Color.accentColor.opacity(0.55)
-                                                : Color.primary.opacity(0.08),
-                                            lineWidth: isSelected ? 1 : 0.6
-                                        )
-                                )
-                        }
-                        .orbitInteractiveButton(pressedScale: 0.96, hoverTint: nil, cornerRadius: 6.5)
+                        quotaOption(mode.displayName, selected: cfg.pillQuotaWindow == mode) {
+                            store.updateAccountCardConfig { $0.pillQuotaWindow = mode }
+                        }.help(mode.descriptionText)
                     }
                 }
-
                 Text(cfg.pillQuotaWindow.descriptionText)
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 10)).foregroundStyle(PulsarInk.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Divider().opacity(0.45)
-
-            // 2. Account card display toggles (strictly right-aligned switches)
-            VStack(alignment: .leading, spacing: 4.5) {
-                Text("额度卡片显示项")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
-
-                customizeToggleRow(
-                    title: "显示头像 / 品牌徽章",
-                    isOn: Binding(
-                        get: { store.registry.settings.accountCardConfig.showAvatar },
-                        set: { value in store.updateAccountCardConfig { $0.showAvatar = value } }
-                    )
-                )
-                customizeToggleRow(
-                    title: "显示 5 小时额度条",
-                    isOn: Binding(
-                        get: { store.registry.settings.accountCardConfig.showFiveHour },
-                        set: { value in store.updateAccountCardConfig { $0.showFiveHour = value } }
-                    )
-                )
-                customizeToggleRow(
-                    title: "显示周额度条",
-                    isOn: Binding(
-                        get: { store.registry.settings.accountCardConfig.showWeekly },
-                        set: { value in store.updateAccountCardConfig { $0.showWeekly = value } }
-                    )
-                )
-                customizeToggleRow(
-                    title: "显示重置倒计时",
-                    isOn: Binding(
-                        get: { store.registry.settings.accountCardConfig.showResetFootnote },
-                        set: { value in store.updateAccountCardConfig { $0.showResetFootnote = value } }
-                    )
-                )
-                customizeToggleRow(
-                    title: "显示来源标签",
-                    isOn: Binding(
-                        get: { store.registry.settings.accountCardConfig.showSourceBadge },
-                        set: { value in store.updateAccountCardConfig { $0.showSourceBadge = value } }
-                    )
-                )
-                customizeToggleRow(
-                    title: "紧凑密度布局",
-                    isOn: Binding(
-                        get: { store.registry.settings.accountCardConfig.compactDensity },
-                        set: { value in store.updateAccountCardConfig { $0.compactDensity = value } }
-                    )
-                )
-            }
-
-            Divider().opacity(0.45)
-
-            // 3. Antigravity tracked pool selector (right below 紧凑密度布局)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text("Antigravity 追踪池")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    if isSingleAgPoolSelected {
-                        Text(agPoolHumanName(activeAgPool))
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(.accentColor)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.accentColor.opacity(0.13))
-                            .clipShape(Capsule())
-                    }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                optionsTitle("账号卡片")
+                AccountCardSizeControl(scale: $accountCardScale)
+                LazyVGrid(columns: pairs, spacing: 7) {
+                    cardToggle("头像与图标", \.showAvatar)
+                    cardToggle("紧凑布局", \.compactDensity)
+                    cardToggle("5 小时额度", \.showFiveHour)
+                    cardToggle("周额度", \.showWeekly)
+                    cardToggle("重置时间", \.showResetFootnote)
+                    cardToggle("来源标签", \.showSourceBadge)
                 }
-
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 5),
-                        GridItem(.flexible(), spacing: 5),
-                    ],
-                    spacing: 5
-                ) {
+                Text("拖动左侧把手排序，靠近边缘自动滚动。")
+                    .font(.system(size: 10)).foregroundStyle(PulsarInk.muted)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
+                optionsTitle("Antigravity 追踪池")
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
                     ForEach(AntigravityPoolPreference.allCases) { pool in
-                        let isSelected = (activeAgPool == pool)
-                        Button {
-                            withAnimation(OrbitMotion.snappy) {
-                                store.setAntigravityPool(pool)
-                            }
-                        } label: {
-                            Text(agPoolGridLabel(pool))
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .foregroundColor(isSelected ? .accentColor : .primary.opacity(0.85))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                        .fill(
-                                            isSelected
-                                                ? Color.accentColor.opacity(0.15)
-                                                : Color.primary.opacity(0.05)
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                        .stroke(
-                                            isSelected
-                                                ? Color.accentColor.opacity(0.55)
-                                                : Color.primary.opacity(0.08),
-                                            lineWidth: isSelected ? 1 : 0.6
-                                        )
-                                )
-                        }
-                        .orbitInteractiveButton(pressedScale: 0.96, hoverTint: nil, cornerRadius: 6.5)
+                        quotaOption(agPoolGridLabel(pool), selected: activePool == pool) {
+                            store.setAntigravityPool(pool)
+                        }.help("联动菜单栏、低额度提醒和账号排序")
                     }
                 }
-
-                Text("同步作用于顶部状态栏、AGY 胶囊、预警色与「最多」角标（选 Gemini 时不再被 Claude/GPT 低周额拉黄）")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    customizeToggleRow(
-                        title: "卡片仅显示所选池",
-                        isOn: Binding(
-                            get: { store.registry.settings.accountCardConfig.filterAntigravityCardPools },
-                            set: { value in store.updateAccountCardConfig { $0.filterAntigravityCardPools = value } }
-                        ),
-                        disabled: !isSingleAgPoolSelected
-                    )
-                    .opacity(isSingleAgPoolSelected ? 1.0 : 0.72)
-
-                    if !isSingleAgPoolSelected {
-                        Text("选择单个追踪池后生效（当前为全部池最低）")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.top, 2)
+                cardToggle("卡片仅显示所选池", \.filterAntigravityCardPools)
+                    .disabled(activePool == .autoLowest)
+                    .opacity(activePool == .autoLowest ? 0.55 : 1)
+                    .help("选定单个追踪池后可开启")
             }
-
-            Divider().opacity(0.45)
-
-            // 4. Popover size presets
-            VStack(alignment: .leading, spacing: 5) {
-                Text("弹窗尺寸预设")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
-
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                optionsTitle("弹窗尺寸")
                 HStack(spacing: 5) {
                     ForEach(PopoverSizePreset.all) { preset in
                         let isActive = abs(settings.popoverWidth - preset.width) <= 4
                             && abs(settings.popoverHeight - preset.height) <= 4
-                        Button {
+                        quotaOption(preset.label, subtitle: "\(Int(preset.width))×\(Int(preset.height))",
+                                    selected: isActive) {
                             applyPopoverSizePreset(width: preset.width, height: preset.height)
-                        } label: {
-                            VStack(spacing: 1.5) {
-                                Text(preset.label)
-                                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
-                                    .foregroundColor(isActive ? .accentColor : .primary)
-                                Text("\(Int(preset.width))×\(Int(preset.height))")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .foregroundColor(isActive ? .accentColor.opacity(0.9) : .secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                    .fill(
-                                        isActive
-                                            ? Color.accentColor.opacity(0.15)
-                                            : Color.primary.opacity(0.05)
-                                    )
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                    .stroke(
-                                        isActive
-                                            ? Color.accentColor.opacity(0.55)
-                                            : Color.primary.opacity(0.08),
-                                        lineWidth: isActive ? 1 : 0.6
-                                    )
-                            )
                         }
-                        .orbitInteractiveButton(pressedScale: 0.96, hoverTint: nil, cornerRadius: 6.5)
                     }
-                }
-
-                Text("提示：也可直接拖拽弹窗左/右/底边或底角自由缩放，双击底角恢复默认。")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                }.help("可拖动弹窗两侧、底边或底角调整大小，双击底角复位")
             }
-
-            Divider().opacity(0.45)
-
             HStack {
-                Button("恢复默认") {
-                    withAnimation(OrbitMotion.snappy) {
-                        store.resetAccountCardConfig()
-                        store.setAntigravityPool(.autoLowest)
-                        store.resetWindowSizes()
-                    }
+                Button("恢复布局") {
+                    accountCardScale = AccountCardSize.standard
+                    store.resetAccountCardConfig()
+                    store.setAntigravityPool(.autoLowest)
+                    store.resetWindowSizes()
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
-
+                .help("恢复额度显示项、追踪池和尺寸，保留外观、邮箱和手动排序")
                 Spacer()
-
-                Button("完成") {
-                    showQuotaCustomizePopover = false
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
+                Button("完成") { showQuotaCustomizePopover = false }
+                    .buttonStyle(.borderedProminent)
+            }.controlSize(.small)
         }
         .padding(12)
         .frame(width: 286)
+        .pulsarPopoverBackground()
     }
 
-    private func customizeToggleRow(
-        title: String,
-        isOn: Binding<Bool>,
-        disabled: Bool = false
-    ) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundColor(disabled ? .secondary : .primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 8)
-            Toggle("", isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(disabled)
+    private func optionsTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(PulsarInk.muted)
+    }
+
+    private func quotaOption(_ title: String, subtitle: String? = nil, selected: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Text(title).font(.system(size: 11, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? PulsarInk.blue : PulsarInk.ink)
+                if let subtitle {
+                    Text(subtitle).font(.system(size: 10)).monospacedDigit().foregroundStyle(PulsarInk.muted)
+                }
+            }
+            .lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 5)
+            .pulsarSurface(radius: 6)
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6).fill(PulsarInk.blue.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PulsarInk.blue.opacity(0.6), lineWidth: 0.8))
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func cardToggle(_ title: String, _ key: WritableKeyPath<AccountCardConfig, Bool>) -> some View {
+        HStack(spacing: 3) {
+            Text(title).font(.system(size: 11.5)).lineLimit(1)
+            Spacer(minLength: 1)
+            Toggle(title, isOn: Binding(
+                get: { store.registry.settings.accountCardConfig[keyPath: key] },
+                set: { value in store.updateAccountCardConfig { $0[keyPath: key] = value } }
+            ))
+            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
     }
 
     private func applyPopoverSizePreset(width: Double, height: Double) {
@@ -1944,7 +1708,7 @@ public struct MenuBarView: View {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.accentColor)
-                Text("\(Int(settings.popoverWidth.rounded())) × \(Int(settings.popoverHeight.rounded()))")
+                Text("\(Int(popoverWidth)) × \(Int(popoverHeight))")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(glassPrimaryInk)
             }
@@ -1980,10 +1744,13 @@ public struct MenuBarView: View {
 
     private func resizeDragGesture(for edge: PopoverResizeEdge) -> some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .global)
-            .onChanged { _ in
+            .onChanged { drag in
                 let currentMouse = NSEvent.mouseLocation
                 if resizeStartMouse == nil || resizeStartSize == nil || activeResizeEdge != edge {
-                    resizeStartMouse = currentMouse
+                    // Include the event that crossed the drag threshold. Use screen
+                    // coordinates thereafter because AppKit repositions the popover.
+                    resizeStartMouse = NSPoint(x: currentMouse.x - drag.translation.width,
+                                               y: currentMouse.y + drag.translation.height)
                     resizeStartSize = CGSize(
                         width: settings.popoverWidth,
                         height: settings.popoverHeight
@@ -2033,27 +1800,10 @@ public struct MenuBarView: View {
         startMouse: NSPoint,
         currentMouse: NSPoint
     ) -> (Double, Double) {
-        let dx = currentMouse.x - startMouse.x
-        let dy = startMouse.y - currentMouse.y
-
-        let rawWidth = edge.adjustsWidth
-            ? Double(startSize.width + edge.widthSign * dx)
-            : Double(startSize.width)
-        let rawHeight = edge.adjustsHeight
-            ? Double(startSize.height + dy)
-            : Double(startSize.height)
-
-        let clampedWidth = AppSettings.clamp(
-            rawWidth.rounded(),
-            to: AppSettings.popoverWidthRange,
-            fallback: AppSettings.defaultPopoverWidth
+        let requested = store.popoverLimits.resized(
+            start: startSize, edge: edge, from: startMouse, to: currentMouse
         )
-        let clampedHeight = AppSettings.clamp(
-            rawHeight.rounded(),
-            to: AppSettings.popoverHeightRange,
-            fallback: AppSettings.defaultPopoverHeight
-        )
-        return (clampedWidth, clampedHeight)
+        return (requested.width, requested.height)
     }
 
     private func resetPopoverSizeToDefault() {
@@ -2366,12 +2116,6 @@ public struct MenuBarView: View {
     private func switchableProviderContent(for provider: ProviderID) -> some View {
         let accountList = store.accounts(for: provider)
         if provider == .claude {
-            HStack(spacing: 6) {
-                claudePassiveSafetyPill
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
             if showInlineClaudeProfileCreator {
                 inlineClaudeProfileCreatorCard
                     .transition(OrbitMotion.panelTransition)
@@ -2380,33 +2124,51 @@ public struct MenuBarView: View {
         if accountList.isEmpty {
             emptySwitchableAccountsCard(for: provider)
         } else {
-            let current = accountList.filter(\.isActiveLive)
-            let other = accountList.filter { !$0.isActiveLive }
-            ForEach(current) { account in
-                accountCard(account: account, provider: provider)
-                    .background(RoundedRectangle(cornerRadius: 11).fill(Color.accentColor.opacity(0.065)))
-                    .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.accentColor.opacity(0.48), lineWidth: 0.8))
+            let now = Date()
+            let entries = accountList.map {
+                PulsarAccountOrder.Entry(account: $0, snapshot: store.snapshot(for: provider, accountId: $0.id),
+                                         settings: accountCardConfig, pool: store.effectiveAntigravityPool(), now: now)
             }
-            if !other.isEmpty {
-                if !current.isEmpty {
-                    Text(provider == .claude ? "其他配置" : "其他账号")
-                        .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 2)
-                }
-                LazyVStack(spacing: 0) {
-                    ForEach(other) { account in
-                        if account.id != other.first?.id { Divider() }
-                        accountCard(account: account, provider: provider)
+            let comparable = entries.compactMap(\.remaining)
+            let best = comparable.count > 1 ? comparable.max() : nil
+            let leaders = Set(entries.filter { best != nil && $0.remaining == best }.map(\.account.id))
+            let mode = accountOrder.mode(for: provider)
+            let ordered = accountOrder.ordered(entries, for: provider)
+            let ids = ordered.map(\.id)
+            if ids.count > 1 {
+                HStack {
+                    AccountDragCaption(motion: accountOrder.motion, manual: mode == .manual)
+                    Spacer(minLength: 2)
+                    Menu {
+                        Picker("排序", selection: Binding(
+                            get: { accountOrder.mode(for: provider) },
+                            set: { accountOrder.select($0, for: provider, visible: ids) }
+                        )) {
+                            ForEach(AccountCardOrder.Mode.allCases, id: \.self) { item in
+                                Text(item.title).tag(item)
+                            }
+                        }.pickerStyle(.inline)
+                    } label: {
+                        Label(mode.title, systemImage: "arrow.up.arrow.down")
                     }
-                }
-                .background(RoundedRectangle(cornerRadius: 10).fill(colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.47)))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.22), lineWidth: 0.6))
+                    .menuStyle(.borderlessButton).controlSize(.small).fixedSize()
+                    .help("手动顺序允许移动当前账号，其他排序将当前账号置顶")
+                }.padding(.horizontal, 3)
             }
+            VStack(spacing: isCompactCards ? 6 : 9) {
+                ForEach(ordered) { account in
+                    let position = AccountCardPosition(order: accountOrder, provider: provider, id: account.id, visible: ids)
+                    accountCard(account: account, position: position, showBest: leaders.contains(account.id))
+                        .modifier(AccountCardDropTarget(position: position, current: account.isActiveLive))
+                }
+            }
+            .animation(reduceMotion ? nil : OrbitMotion.snappy, value: ids)
+            .onChange(of: ids) { _ in accountOrder.motion.cancel() }
         }
     }
 
-    private func accountCard(account: AccountRecord, provider: ProviderID) -> some View {
+    private func accountCard(account: AccountRecord, position: AccountCardPosition, showBest: Bool) -> some View {
+        let provider = position.provider
         let snap = store.snapshot(for: provider, accountId: account.id)
         let cfg = accountCardConfig
         let key = QuotaHistoryStore.accountKey(provider: provider, accountId: account.id)
@@ -2415,28 +2177,38 @@ public struct MenuBarView: View {
         let raw = snap?.windows ?? []
         let scoped = filtered ? raw.filter { store.isAntigravityWindowMatchingPool($0) } : raw
         let windows = filteredVisibleWindows(from: scoped)
-        let canChart = snap?.status.isReady == true && !raw.isEmpty
+        let canChart = snap?.status.isReady == true && !scoped.isEmpty
         let isExpanded = canChart && expandedCurveAccountKeys.contains(key)
         let isDetailed = expandedAccountDetails.contains(key)
         let slug = provider == .claude ? store.claudeProfileId(for: account.id) : nil
         let canRemove = slug?.lowercased() != ClaudeProvider.defaultProfileSlug
         let displayName = PulsarPrivacy.accountName(account, masked: masksAccountEmails)
-        let showBest = account.isBestRemaining && (provider != .claude || store.accounts(for: .claude).filter {
-            store.snapshot(for: .claude, accountId: $0.id)?.status.isReady == true
-        }.count > 1)
-        return VStack(alignment: .leading, spacing: isCompactCards ? 3 : 5) {
-            HStack(spacing: 6) {
-                if cfg.showAvatar {
-                    accountAvatarView(for: account, tint: OrbitTheme.avatarColor(seed: account.id))
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Text(verbatim: displayName.isEmpty ? provider.displayName : displayName)
-                            .font(.system(size: 12.5, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                        if let plan = snap?.plan ?? account.plan, plan.kind != .unknown { planBadge(plan) }
+        let main = account.isActiveLive && snap?.status.isReady == true
+        let text = PulsarInk.ink
+        let muted = PulsarInk.muted
+        let nameLayout = cardSize.stackPlan(width: popoverWidth)
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 5))
+        let hasExtra = (isDetailed && (snap != nil || canRemove)) || isExpanded || confirmRemoveAccountId == account.id
+
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: cardSize.points(isCompactCards ? 4 : 7)) {
+                HStack(spacing: isNarrowLayout ? 4 : 6) {
+                    if position.visible.count > 1 { position.handle }
+                    if cfg.showAvatar {
+                        accountAvatarView(for: account, tint: main ? PulsarInk.sky : OrbitTheme.avatarColor(seed: account.id))
+                            .accessibilityHidden(true)
                     }
-                    if !account.email.isEmpty || masksAccountEmails || slug != nil {
+                    VStack(alignment: .leading, spacing: cardSize.points(2)) {
+                        nameLayout {
+                            Text(verbatim: displayName.isEmpty ? provider.displayName : displayName)
+                                .font(.system(size: cardSize.font(main ? 14 : 12.5), weight: .semibold))
+                                .foregroundStyle(text).lineLimit(1).truncationMode(.middle)
+                                .help(displayName)
+                            if let plan = snap?.plan ?? account.plan, plan.kind != .unknown {
+                                planBadge(plan, provider: provider, onDark: main).layoutPriority(1)
+                            }
+                        }
                         let identity: String = {
                             if masksAccountEmails {
                                 return (account.email.isEmpty || displayName == "***" ? "" : "*** · ") + PulsarPrivacy.accountCode(account)
@@ -2444,84 +2216,119 @@ public struct MenuBarView: View {
                             return !account.email.isEmpty && account.email != account.displayName ? account.email : (slug ?? "")
                         }()
                         if !identity.isEmpty {
-                            Text(verbatim: displayed(identity)).font(.system(size: 10)).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
+                            Text(verbatim: displayed(identity))
+                                .font(.system(size: cardSize.font(10), design: masksAccountEmails ? .monospaced : .default))
+                                .foregroundStyle(muted).lineLimit(1).truncationMode(.middle)
                         }
                     }
-                }
-                Spacer(minLength: 2)
-                if showBest {
-                    Image(systemName: "crown.fill").font(.system(size: 9, weight: .medium))
-                        .foregroundColor(PulsarPalette.warning).help("当前追踪口径余量最多").accessibilityLabel("余量最多")
-                }
-                if account.isActiveLive {
-                    Label(provider == .claude ? "默认" : "使用中", systemImage: "checkmark")
-                        .font(.system(size: 10, weight: .semibold)).foregroundColor(.accentColor).fixedSize()
-                } else {
-                    Button {
-                        Task { await store.switchAccount(provider: provider, account: account) }
-                    } label: {
-                        Label(provider == .claude ? "设为默认" : "切换", systemImage: "arrow.left.arrow.right")
-                            .font(.system(size: 10.5, weight: .semibold))
+                    Spacer(minLength: 1)
+                    if showBest {
+                        Image(systemName: "crown.fill").font(.system(size: cardSize.font(10)))
+                            .foregroundColor(PulsarInk.amber)
+                            .help("可见额度中最低余量最高").accessibilityLabel("可见窗口余量最多")
                     }
-                    .buttonStyle(.bordered).controlSize(.small).tint(.accentColor)
-                    .disabled(store.busyActionLabel != nil)
-                    .help("切换至 \(displayName) · \(PulsarPrivacy.accountCode(account))")
+                    if account.isActiveLive {
+                        Label(provider == .claude ? "默认" : "使用中", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: cardSize.font(10.5), weight: .semibold))
+                            .foregroundColor(main ? PulsarInk.mint : PulsarInk.blue).fixedSize()
+                    } else {
+                        Button {
+                            Task { await store.switchAccount(provider: provider, account: account) }
+                        } label: {
+                            Text(provider == .claude ? "设为默认" : "切换")
+                                .font(.system(size: cardSize.font(11), weight: .semibold))
+                                .foregroundStyle(PulsarInk.blue)
+                                .padding(.horizontal, isNarrowLayout ? 7 : 9).frame(height: max(23, cardSize.points(24)))
+                                .background(PulsarInk.blue.opacity(0.085), in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).fixedSize().disabled(store.busyActionLabel != nil)
+                        .help("切换至 \(displayName) · \(PulsarPrivacy.accountCode(account))")
+                        .accessibilityLabel("切换至 \(displayName) · \(PulsarPrivacy.accountCode(account))")
+                    }
                 }
-            }
 
-            accountQuotaBody(provider: provider, snapshot: snap, visibleWindows: windows,
-                             accountId: account.id, focusedAntigravityPool: activePool == .autoLowest ? nil : activePool,
-                             missingFilteredAntigravityPool: filtered && !raw.isEmpty && scoped.isEmpty ? activePool : nil,
-                             expanded: isDetailed)
+                accountQuotaBody(provider: provider, snapshot: snap, visibleWindows: windows,
+                                 accountId: account.id, focusedAntigravityPool: activePool == .autoLowest ? nil : activePool,
+                                 missingFilteredAntigravityPool: filtered && !raw.isEmpty && scoped.isEmpty ? activePool : nil,
+                                 expanded: isDetailed, highlighted: main)
 
-            if isDetailed, let snap {
-                if let balance = snap.balance { supplementaryBalanceCard(balance, compact: true) }
-                if let details = focusFooterSummary(for: snap, visibleWindows: windows, preferredAntigravityPool: activePool, strictPoolFilter: filtered) {
-                    Text(displayed(details.text)).font(.system(size: 10)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true).help(displayed(details.tooltip))
+                HStack(spacing: 7) {
+                    if snap?.status.isStale == true {
+                        Label("缓存待更新", systemImage: "clock")
+                            .font(.system(size: cardSize.font(10.5), weight: .medium))
+                            .foregroundColor(PulsarInk.amber).fixedSize()
+                    } else if cfg.showSourceBadge, let snap, !snap.sourceLabel.isEmpty {
+                        Text(verbatim: displayed(snap.sourceLabel)).font(.system(size: cardSize.font(10)))
+                            .foregroundStyle(muted).lineLimit(1).truncationMode(.tail)
+                            .help(displayed(snap.sourceLabel))
+                    }
+                    if let note = snap?.paceNote, !note.isEmpty, cfg.showResetFootnote {
+                        Text(verbatim: displayed(note)).font(.system(size: cardSize.font(10))).foregroundStyle(muted)
+                            .lineLimit(1).help(displayed(note))
+                    }
+                    Spacer(minLength: 0)
+                    if canChart {
+                        curveTogglePill(accountKey: key, isExpanded: isExpanded, compact: isNarrowLayout, onDark: main)
+                    }
+                    Button {
+                        if isDetailed { expandedAccountDetails.remove(key) } else { expandedAccountDetails.insert(key) }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(isDetailed ? "收起" : "明细")
+                            Image(systemName: isDetailed ? "chevron.up" : "chevron.down").font(.system(size: cardSize.font(8)))
+                        }
+                        .font(.system(size: cardSize.font(10.5), weight: .medium))
+                        .frame(height: max(19, cardSize.points(19))).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).fixedSize().foregroundStyle(main ? PulsarInk.sky : PulsarInk.blue)
+                    .accessibilityLabel(isDetailed ? "收起账号明细" : "展开账号明细")
+                    .help(isDetailed ? "收起账号明细" : "全部额度、来源与账号操作")
                 }
-                if let slug { claudeProfileSlugBadge(slug, isDefault: !canRemove) }
             }
+            .padding(.horizontal, main ? 12 : 10)
+            .padding(.vertical, cardSize.points(isCompactCards ? (main ? 8 : 6) : (main ? 11 : 8)))
 
-            HStack(spacing: 5) {
-                if cfg.showSourceBadge, let snap, !snap.sourceLabel.isEmpty {
-                    Text(displayed(snap.sourceLabel) + (snap.status.isStale ? " · 缓存" : ""))
-                        .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                }
-                if let note = snap?.paceNote, !note.isEmpty, cfg.showResetFootnote {
-                    Text(displayed(note)).font(.system(size: 10)).foregroundStyle(.secondary)
-                        .lineLimit(1).help(displayed(note))
-                }
-                Spacer(minLength: 1)
-                if canChart {
-                    curveTogglePill(accountKey: key, isExpanded: isExpanded, compact: isNarrowLayout)
-                }
-                Button {
-                    if isDetailed { expandedAccountDetails.remove(key) } else { expandedAccountDetails.insert(key) }
-                } label: {
-                    Image(systemName: isDetailed ? "chevron.up" : "ellipsis")
-                        .frame(width: 23, height: 17).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .accessibilityLabel(isDetailed ? "收起账号明细" : "展开账号明细")
-                .help(isDetailed ? "收起账号明细" : "全部额度、来源与账号操作")
-            }
-            if isDetailed && canRemove && confirmRemoveAccountId != account.id {
-                Button(provider == .claude ? "移除配置…" : "移除账号…") { confirmRemoveAccountId = account.id }
-                    .font(.caption).buttonStyle(.link).disabled(store.busyActionLabel != nil)
-            }
-            if canRemove && confirmRemoveAccountId == account.id {
-                inlineRemoveConfirmation(account: account, provider: provider)
-            }
-            if isExpanded, let snap {
-                quotaHistoryPanel(snapshot: snap, accountKey: key, preferredPool: activePool,
-                                  width: max(200, popoverWidth - (isNarrowLayout ? 41 : 48)))
+
+            if hasExtra {
+                VStack(alignment: .leading, spacing: cardSize.points(7)) {
+                    if isDetailed, let snap {
+                        if let balance = snap.balance { supplementaryBalanceCard(balance, compact: true) }
+                        if !snap.sourceLabel.isEmpty || snap.status.fetchedAt != nil {
+                            HStack {
+                                Text(verbatim: displayed(snap.sourceLabel)).lineLimit(1)
+                                Spacer()
+                                if let timestamp = snap.status.fetchedAt {
+                                    Text(store.relativeTimeAgoString(since: timestamp) + "更新")
+                                }
+                            }.font(.system(size: cardSize.font(11))).foregroundStyle(PulsarInk.muted)
+                        }
+                        if let note = snap.paceNote, !note.isEmpty {
+                            Text(verbatim: displayed(note)).font(.system(size: cardSize.font(11))).foregroundStyle(PulsarInk.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let slug { claudeProfileSlugBadge(slug, isDefault: !canRemove) }
+                    }
+                    if isExpanded, let snap {
+                        quotaHistoryPanel(snapshot: snap, accountKey: key, preferredPool: activePool,
+                                          width: max(200, popoverWidth - (isNarrowLayout ? 41 : 48)))
+                    }
+                    if isDetailed && canRemove && confirmRemoveAccountId != account.id {
+                        Button(provider == .claude ? "移除配置…" : "移除账号…") { confirmRemoveAccountId = account.id }
+                            .font(.system(size: cardSize.font(11))).buttonStyle(.link).disabled(store.busyActionLabel != nil)
+                    }
+                    if canRemove && confirmRemoveAccountId == account.id {
+                        inlineRemoveConfirmation(account: account, provider: provider)
+                    }
+                }.padding(.horizontal, 10).padding(.vertical, cardSize.points(8))
             }
         }
-        .padding(.horizontal, isCompactCards ? 8 : 10)
-        .padding(.vertical, isCompactCards ? 5 : 7)
+        .contentShape(Rectangle())
         .contextMenu {
+            if position.visible.count > 1 {
+                position.menu
+                Divider()
+            }
             if !account.isActiveLive {
                 Button(provider == .claude ? "设为默认配置" : "切换为此账号") {
                     Task { await store.switchAccount(provider: provider, account: account) }
@@ -2709,27 +2516,28 @@ public struct MenuBarView: View {
 
     private func accountAvatarView(for account: AccountRecord, tint: Color) -> some View {
         let initial = avatarInitial(for: account)
+        let diameter = cardSize.points(28)
         let loadedImage = store.avatarImages[account.id]
 
         return ZStack {
             Circle()
                 .fill(tint.opacity(0.18))
             if initial == "*" || initial == "?" {
-                Image(systemName: "person.fill").font(.system(size: 12)).foregroundColor(tint)
+                Image(systemName: "person.fill").font(.system(size: cardSize.font(12))).foregroundColor(tint)
             } else {
-                Text(initial).font(.system(size: 12.5, weight: .semibold)).foregroundColor(tint)
+                Text(initial).font(.system(size: cardSize.font(12.5), weight: .semibold)).foregroundColor(tint)
             }
 
             if let nsImage = loadedImage {
                 Image(nsImage: nsImage)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 28, height: 28)
+                    .frame(width: diameter, height: diameter)
                     .clipShape(Circle())
                     .transition(.opacity)
             }
         }
-        .frame(width: 28, height: 28)
+        .frame(width: diameter, height: diameter)
         .overlay(
             Circle()
                 .stroke(
@@ -2737,6 +2545,7 @@ public struct MenuBarView: View {
                     lineWidth: 0.75
                 )
         )
+        .help(store.avatarSourceLabel(for: account) ?? (loadedImage == nil ? "账号标识" : "账号头像"))
         .animation(OrbitMotion.hover, value: loadedImage != nil)
         .onAppear {
             store.ensureAvatarLoaded(for: account)
@@ -2765,16 +2574,6 @@ public struct MenuBarView: View {
             }
         }
 
-        nonisolated var tagText: String? {
-            switch self {
-            case .fiveHour: return "5小时"
-            case .daily: return "日"
-            case .weekly: return "周"
-            case .monthly: return "月"
-            case .other: return nil
-            }
-        }
-
         nonisolated var matrixLabel: String? {
             switch self {
             case .fiveHour: return "5 小时"
@@ -2795,15 +2594,7 @@ public struct MenuBarView: View {
             }
         }
 
-        var tint: Color {
-            switch self {
-            case .fiveHour: return Color(nsColor: .systemBlue)
-            case .daily: return Color(nsColor: .systemTeal)
-            case .weekly: return Color(nsColor: .systemPurple)
-            case .monthly: return Color(nsColor: .systemIndigo)
-            case .other: return Color.secondary
-            }
-        }
+
     }
 
     private struct ParsedWindowMeta {
@@ -2817,10 +2608,6 @@ public struct MenuBarView: View {
         let id: String
         let poolName: String?
         let items: [ParsedWindowMeta]
-    }
-
-    private func classifyCadence(for window: QuotaWindow) -> WindowCadence {
-        WindowCadence(from: window.cadence)
     }
 
     private func filteredVisibleWindows(from windows: [QuotaWindow]) -> [QuotaWindow] {
@@ -2990,7 +2777,8 @@ public struct MenuBarView: View {
         accountId: String,
         focusedAntigravityPool: AntigravityPoolPreference? = nil,
         missingFilteredAntigravityPool: AntigravityPoolPreference? = nil,
-        expanded: Bool
+        expanded: Bool,
+        highlighted: Bool
     ) -> some View {
         if let snapshot {
             switch snapshot.status {
@@ -3006,37 +2794,31 @@ public struct MenuBarView: View {
                 .padding(.vertical, 3)
 
             case .ready:
-                if snapshot.windows.isEmpty && snapshot.balance == nil {
-                    Text("已连接，暂无可用配额窗口数据")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                } else {
-                    let groups = groupAccountWindows(visibleWindows)
-                    let hasActivePoolFocus = (focusedAntigravityPool != nil)
-                    VStack(alignment: .leading, spacing: isCompactCards ? 2.5 : 4) {
-                        if let missingPool = missingFilteredAntigravityPool {
-                            missingAntigravityPoolRow(pool: missingPool)
-                        } else if groups.isEmpty && !snapshot.windows.isEmpty {
-                            hiddenQuotaWindowsCompactRow
-                        } else {
-                            let preferred = groups.first { group in
-                                hasActivePoolFocus && group.items.contains { store.isAntigravityWindowMatchingPool($0.window) }
-                            } ?? groups.first
-                            let shown = expanded ? groups : preferred.map { [$0] } ?? []
-                            ForEach(shown) { group in
-                                let isFocusedRow = hasActivePoolFocus
-                                    && group.items.contains { store.isAntigravityWindowMatchingPool($0.window) }
-                                accountMatrixGroupRows(
-                                    group,
-                                    isFocusedPool: isFocusedRow,
-                                    hasPoolFocusContext: hasActivePoolFocus
-                                )
-                            }
+                let grouped = groupAccountWindows(visibleWindows)
+                let matched = PulsarQuota.focus(visibleWindows, provider: provider, pool: focusedAntigravityPool ?? .autoLowest)
+                let preferred = grouped.first { group in group.items.contains { $0.window.id == matched?.id } }
+                let ordered = (preferred.map { [$0] } ?? []) + grouped.filter { $0.id != preferred?.id }
+                VStack(alignment: .leading, spacing: cardSize.points(isCompactCards ? 5 : 8)) {
+                    if let missingPool = missingFilteredAntigravityPool {
+                        missingAntigravityPoolRow(pool: missingPool)
+                    } else if grouped.isEmpty && !snapshot.windows.isEmpty {
+                        hiddenQuotaWindowsCompactRow
+                    } else if grouped.isEmpty, let balance = snapshot.balance {
+                        Text(AppStore.exactCurrencyString(balance)).font(.system(size: cardSize.font(13), weight: .semibold)).monospacedDigit()
+                    } else if grouped.isEmpty {
+                        Text("已连接，暂无额度记录").font(.system(size: 11)).foregroundColor(.secondary)
+                    } else {
+                        ForEach(expanded ? ordered : Array(ordered.prefix(1))) { group in
+                            accountMatrixGroupRows(group, highlighted: highlighted, primary: group.id == preferred?.id)
                         }
-
-                        if groups.count > 1 && !expanded {
-                            Text("另有 \(groups.count - 1) 个额度组，展开明细可查看")
-                                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        if ordered.count > 1 && !expanded {
+                            Button {
+                                expandedAccountDetails.insert(QuotaHistoryStore.accountKey(provider: provider, accountId: accountId))
+                            } label: {
+                                Text("另有 \(ordered.count - 1) 组 · " + ordered.dropFirst().compactMap(\.poolName).map(displayed).joined(separator: "、"))
+                                    .font(.system(size: cardSize.font(10))).lineLimit(1).truncationMode(.tail)
+                                    .foregroundColor(PulsarInk.muted)
+                            }.buttonStyle(.plain)
                         }
                     }
                 }
@@ -3152,63 +2934,32 @@ public struct MenuBarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    @ViewBuilder
-    private func accountMatrixGroupRows(
-        _ group: AccountWindowGroup,
-        isFocusedPool: Bool = false,
-        hasPoolFocusContext: Bool = false
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if let pool = group.poolName, !pool.isEmpty {
-                Text(displayed(pool)).font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(isFocusedPool ? .accentColor : .secondary)
+    private func accountMatrixGroupRows(_ group: AccountWindowGroup, highlighted: Bool, primary: Bool) -> some View {
+        let columns = cardSize.columns(width: popoverWidth, highlighted: highlighted && primary)
+        return VStack(alignment: .leading, spacing: cardSize.points(columns == 1 ? 6 : 3)) {
+            if let pool = group.poolName, !pool.isEmpty, pool != selectedProvider.displayName {
+                Text(verbatim: displayed(pool)).font(.system(size: cardSize.font(10.5), weight: .semibold))
+                    .foregroundColor(PulsarInk.muted)
             }
-            ForEach(Array(stride(from: 0, to: group.items.count, by: 2)), id: \.self) { offset in
-                HStack(alignment: .top, spacing: 12) {
-                    matrixWindowCell(group.items[offset], poolTitle: group.poolName ?? "主额度")
-                    if offset + 1 < group.items.count {
-                        matrixWindowCell(group.items[offset + 1], poolTitle: group.poolName ?? "主额度")
+            ForEach(Array(stride(from: 0, to: group.items.count, by: columns)), id: \.self) { offset in
+                HStack(alignment: .top, spacing: 13) {
+                    ForEach(group.items[offset..<min(group.items.count, offset + columns)], id: \.window.id) { item in
+                        let pool = group.poolName ?? "主额度"
+                        let label = displayed(cadenceMatrixLabel(for: item, poolTitle: pool))
+                        quotaReading(item.window, title: label, pool: pool, highlighted: highlighted && primary)
                     }
                 }
             }
         }
     }
 
-    private func matrixWindowCell(_ item: ParsedWindowMeta, poolTitle: String) -> some View {
-        let window = item.window
-        let showRemaining = settings.showRemainingPercent
-        let fraction = showRemaining ? window.remainingFraction : 1 - window.remainingFraction
-        let low = window.remainingFraction <= warnThreshold
-        let tint = low ? PulsarPalette.warning : (item.cadence == .weekly ? PulsarPalette.weekly : PulsarPalette.fiveHour)
-        let caption = displayed(cadenceMatrixLabel(for: item, poolTitle: poolTitle, compact: isNarrowLayout))
-        let pct = Formatters.percentString(remainingFraction: window.remainingFraction, showRemaining: showRemaining)
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(caption).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 2)
-                if low { Image(systemName: "exclamationmark.triangle").font(.system(size: 8)).foregroundColor(tint) }
-                Text(pct).font(.system(size: 13, weight: .semibold)).monospacedDigit()
-                    .foregroundColor(low ? tint : .primary).lineLimit(1)
-            }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.12))
-                    Capsule().fill(tint).frame(width: geo.size.width * max(0, min(1, fraction)))
-                    ForEach(1..<4) { tick in
-                        Rectangle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.60))
-                            .frame(width: 0.7).offset(x: geo.size.width * CGFloat(tick) / 4)
-                    }
-                }
-            }.frame(height: isCompactCards ? 3 : 4)
-            if accountCardConfig.showResetFootnote, let reset = window.resetAt {
-                Text(settings.showResetRelative ? Formatters.relativeResetString(to: reset) : Formatters.absoluteResetString(reset))
-                    .font(.system(size: 9.5)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .help(displayed(windowTooltip(window, poolTitle: poolTitle, cadenceLabel: caption)))
-        .accessibilityElement(children: .combine)
+    private func quotaReading(_ window: QuotaWindow, title: String, pool: String, highlighted: Bool) -> some View {
+        let reset = accountCardConfig.showResetFootnote
+            ? Formatters.resetDisplayString(window.resetAt, relative: settings.showResetRelative) : ""
+        return PulsarWindowReading(window: window, title: title, reset: reset,
+            tooltip: displayed(windowTooltip(window, poolTitle: pool, cadenceLabel: title)),
+            showRemaining: settings.showRemainingPercent, warning: warnThreshold,
+            highlighted: highlighted, compact: isCompactCards, size: cardSize)
     }
 
     private func cadenceMatrixLabel(
@@ -3256,22 +3007,6 @@ public struct MenuBarView: View {
             parts.append(detail)
         }
         return displayed(parts.joined(separator: "\n"))
-    }
-
-    private func focusFooterSummary(
-        for snapshot: QuotaSnapshot,
-        visibleWindows: [QuotaWindow],
-        preferredAntigravityPool: AntigravityPoolPreference = .autoLowest,
-        strictPoolFilter: Bool = false
-    ) -> (text: String, tooltip: String)? {
-        Self.buildFocusFooterSummary(
-            for: snapshot,
-            visibleWindows: visibleWindows,
-            preferredAntigravityPool: preferredAntigravityPool,
-            strictPoolFilter: strictPoolFilter,
-            popoverWidth: popoverWidth,
-            showResetRelative: settings.showResetRelative
-        )
     }
 
     /// Builds the single-line card reset footnote (displaying both `5h` and `周`/`月` countdowns when both exist
@@ -3366,8 +3101,7 @@ public struct MenuBarView: View {
         } else {
             poolPrefix = nil
             if snapshot.provider == .codex {
-                let coreOnly = allResetWindows.filter { !$0.id.lowercased().hasPrefix("add_") }
-                scopedResetWindows = coreOnly.isEmpty ? allResetWindows : coreOnly
+                scopedResetWindows = PulsarQuota.codexMain(allResetWindows)
             } else {
                 scopedResetWindows = allResetWindows
             }
@@ -3475,18 +3209,6 @@ public struct MenuBarView: View {
         return (segments.joined(separator: " · "), tooltipLines.joined(separator: "\n"))
     }
 
-    private func cadenceTagBadge(_ text: String, tint: Color) -> some View {
-        Text(displayed(text))
-            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-            .foregroundColor(tint)
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 1.5)
-            .background(tint.opacity(0.13))
-            .clipShape(Capsule())
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
     private func emptySwitchableAccountsCard(for provider: ProviderID) -> some View {
         VStack(spacing: 10) {
             ProviderBrandIconView(
@@ -3512,87 +3234,99 @@ public struct MenuBarView: View {
         .orbitCardStyle(cornerRadius: 11, hoverLift: false)
     }
 
-    // MARK: - Single-Provider CodexBar-Style Card (Grok, Cursor, Kimi, DeepSeek)
+    // MARK: - Usage by local client and single-account providers
+
+    @ViewBuilder
+    private func providerUsageShortcut(for provider: ProviderID) -> some View {
+        let client = provider.tokenClient
+        if let summary = store.tokenUsage?.ranges[.days7],
+           let row = summary.byClient.first(where: { $0.client == client }), row.totals.totalTokens > 0 {
+            Button {
+                store.tokenClientFilter = client
+                store.selectTokenUsagePreset(.days7)
+                store.selectPopoverTab(.tokenUsage)
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        PulsarSectionLabel(title: "\(client.displayName) · 近 7 天", symbol: "chart.bar")
+                        Spacer(minLength: 4)
+                        Text("查看用量").font(.system(size: 10.5, weight: .medium)).foregroundStyle(PulsarInk.blue)
+                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(PulsarInk.blue)
+                    }
+                    HStack(spacing: 10) {
+                        shortcutValue("Token 总量", TokenFormatters.compactTokens(row.totals.totalTokens))
+                        shortcutValue("API 估值", TokenFormatters.usd(row.totals.estimatedCostUSD))
+                        shortcutValue("消息", TokenAnalyticsStyle.compactCount(row.totals.messageCount))
+                    }
+                    let models = summary.byModel.filter { $0.client == client }.sorted { $0.totals.totalTokens > $1.totals.totalTokens }
+                    if !models.isEmpty {
+                        Divider()
+                        ForEach(models.prefix(3)) { model in
+                            HStack(spacing: 8) {
+                                Text(verbatim: displayed(model.modelId)).lineLimit(1).truncationMode(.middle)
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                let share = Double(model.totals.totalTokens) / Double(row.totals.totalTokens)
+                                PulsarMeter(fraction: share, color: TokenAnalyticsStyle.color(for: client), height: 4)
+                                    .frame(width: min(110, popoverWidth * 0.20))
+                                Text(TokenOrder.shareText(share)).monospacedDigit()
+                                    .frame(width: 43, alignment: .trailing)
+                            }
+                            .font(.system(size: 10.5, weight: .medium)).foregroundStyle(PulsarInk.ink)
+                        }
+                    }
+                    Text("按本机客户端汇总，包含所有账号").font(.system(size: 10)).foregroundStyle(PulsarInk.muted)
+                }
+                .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                .pulsarSurface().contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("打开 \(client.displayName) 近 7 天的本机用量。API 估值按公开价格计算，实际账单请以服务商为准。")
+        }
+    }
+
+    private func shortcutValue(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.system(size: 10)).foregroundStyle(PulsarInk.muted)
+            Text(value).font(.system(size: 14, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(PulsarInk.ink).lineLimit(1).minimumScaleFactor(0.76)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     @ViewBuilder
     private func singleProviderContent(for provider: ProviderID) -> some View {
         let account = store.primaryAccount(for: provider)
         let snap = store.primarySnapshot(for: provider)
-        let plan = snap?.plan ?? account?.plan
         let cfg = accountCardConfig
-        let cardSpacing: CGFloat = isCompactCards ? 8.5 : 12
-        let cardPadding: CGFloat = isCompactCards ? (isNarrowLayout ? 9 : 10) : (isNarrowLayout ? 11 : 13)
-        let iconBoxSize: CGFloat = isCompactCards ? 30 : 34
-        let iconSize: CGFloat = isCompactCards ? 18 : 20
 
-        VStack(alignment: .leading, spacing: cardSpacing) {
-            // Top header
-            HStack(spacing: isNarrowLayout ? 8 : 10) {
+        VStack(alignment: .leading, spacing: cardSize.points(isCompactCards ? 8 : 11)) {
+            HStack(spacing: 7) {
                 if cfg.showAvatar {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
-                                ProviderBrandIcon.isTemplateMark(for: provider)
-                                    ? Color.accentColor.opacity(0.13)
-                                    : Color.primary.opacity(0.055)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.075), lineWidth: 0.6)
-                            )
-                            .frame(width: iconBoxSize, height: iconBoxSize)
-                        ProviderBrandIconView(
-                            provider: provider,
-                            size: iconSize,
-                            renderingAccent: .accentColor
-                        )
-                    }
+                    ProviderBrandIconView(provider: provider, size: cardSize.points(17), renderingAccent: PulsarInk.ink)
                 }
-
-                VStack(alignment: .leading, spacing: isCompactCards ? 1 : 2) {
-                    HStack(spacing: 6) {
-                        Text(provider.displayName)
-                            .font(.system(size: isCompactCards ? 13 : 14, weight: .bold))
-                            .lineLimit(1)
-                        if let plan, plan.kind != .unknown {
-                            planBadge(plan)
-                        }
-                    }
-
-                    let subtitle = resolvedSingleProviderSubtitle(provider: provider, account: account)
-                    Text(displayed(subtitle))
-                        .font(.system(size: isCompactCards ? 10.5 : 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Spacer(minLength: 4)
-
-                if cfg.showSourceBadge, let snap, !snap.sourceLabel.isEmpty {
-                    sourceBadge(snap.sourceLabel, isStale: snap.status.isStale)
+                let subtitle = displayed(resolvedSingleProviderSubtitle(provider: provider, account: account))
+                Text(verbatim: subtitle).font(.system(size: cardSize.font(11), weight: .medium))
+                    .foregroundStyle(PulsarInk.ink).lineLimit(1).truncationMode(.middle).help(subtitle)
+                Spacer(minLength: 2)
+                if snap?.status.isStale == true {
+                    Label("缓存待更新", systemImage: "clock").font(.system(size: cardSize.font(10), weight: .medium))
+                        .foregroundStyle(PulsarPalette.warning).fixedSize()
+                } else if cfg.showSourceBadge, let source = snap?.sourceLabel, !source.isEmpty, source != subtitle {
+                    Text(verbatim: displayed(source)).font(.system(size: cardSize.font(10))).foregroundStyle(PulsarInk.muted)
+                        .lineLimit(1).help(displayed(source))
                 }
             }
-
-            if provider == .claude {
-                claudePassiveSafetyPill
-            }
-
-            Divider().opacity(0.35)
-
-            // Main Hero + Progress Bars
             if let snap {
                 switch snap.status {
                 case .loading:
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("正在获取 \(provider.displayName) 最新配额...")
-                            .font(.system(size: 12))
+                        Text("正在获取 \(provider.displayName) 最新额度…")
+                            .font(.system(size: cardSize.font(12)))
                             .foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 24)
+                    .padding(.vertical, cardSize.points(24))
 
                 case .ready(let fetchedAt, _):
                     readySingleProviderBody(provider: provider, snapshot: snap, fetchedAt: fetchedAt)
@@ -3611,11 +3345,11 @@ public struct MenuBarView: View {
                     Image(systemName: "arrow.clockwise.circle")
                         .foregroundColor(.secondary)
                     Text("等待刷新 \(provider.displayName) 配额数据")
-                        .font(.system(size: 12))
+                        .font(.system(size: cardSize.font(12)))
                         .foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 24)
+                .padding(.vertical, cardSize.points(24))
             }
 
             // Inline API Key quick editor (Kimi / DeepSeek)
@@ -3624,258 +3358,91 @@ public struct MenuBarView: View {
                     .transition(OrbitMotion.panelTransition)
             }
         }
-        .padding(cardPadding)
-        .orbitCardStyle(
-            cornerRadius: 12,
-            isHighlighted: false,
-            hoverLift: false
-        )
+        .padding(.horizontal, isCompactCards ? 9 : 11)
+        .padding(.vertical, cardSize.points(isCompactCards ? 9 : 11))
+        .pulsarSurface()
         .animation(OrbitMotion.snappy, value: showInlineAPIKeyEditor)
     }
 
     private var claudePassiveSafetyPill: some View {
-        let green = Color(nsColor: .systemGreen)
-        let isDark = (colorScheme == .dark)
-        return HStack(spacing: 4.5) {
-            Image(systemName: "checkmark.shield.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(green)
-            Text("纯本地被动 · 零联网 · 不碰桌面端")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(isDark ? green.opacity(0.95) : green.opacity(0.88))
-                .lineLimit(1)
-                .minimumScaleFactor(0.84)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(green.opacity(isDark ? 0.14 : 0.10))
-        .overlay(
-            Capsule()
-                .strokeBorder(green.opacity(isDark ? 0.34 : 0.24), lineWidth: 0.65)
-        )
-        .clipShape(Capsule())
-        .help("仅离线读取 ~/.config/pulsar/claude-cli-profiles.json、独立配置目录 .claude.json 与 ~/.cache/pulsar/claude-cli-quotas/，零网络请求、零钥匙串读取、不触碰 Claude 桌面端")
+        Label("本地只读", systemImage: "checkmark.shield")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(PulsarInk.positive)
+            .help("仅使用 Claude CLI 的本机配置与额度缓存。设为默认只更新本机配置指针，不控制桌面端。")
     }
 
     @ViewBuilder
     private func readySingleProviderBody(provider: ProviderID, snapshot: QuotaSnapshot, fetchedAt: Date) -> some View {
-        let cfg = accountCardConfig
-        let visibleWindows = filteredVisibleWindows(from: snapshot.windows)
-        let primaryWindow = visibleWindows.first(where: { $0.isPrimary }) ?? visibleWindows.first
-        let heroFontSize: CGFloat = isCompactCards ? 25 : 30
-        let accountKey = QuotaHistoryStore.accountKey(provider: provider, accountId: snapshot.accountId)
-        let canShowCurve = !snapshot.windows.isEmpty
-        let isCurveExpanded = canShowCurve && expandedCurveAccountKeys.contains(accountKey)
-        let singleCardPad: CGFloat = isCompactCards ? (isNarrowLayout ? 9 : 10) : (isNarrowLayout ? 11 : 13)
-        let cardInnerWidth = max(240, popoverWidth - (isNarrowLayout ? 18 : 24) - singleCardPad * 2)
+        let windows = filteredVisibleWindows(from: snapshot.windows)
+        let primary = windows.first(where: \.isPrimary) ?? windows.first
+        let additional = windows.filter { $0.id != primary?.id }
+        let key = QuotaHistoryStore.accountKey(provider: provider, accountId: snapshot.accountId)
+        let expanded = expandedCurveAccountKeys.contains(key)
+        let hasBalanceOnly = snapshot.windows.isEmpty && snapshot.balance != nil
 
-        VStack(alignment: .leading, spacing: isCompactCards ? 8 : 12) {
-            if snapshot.windows.isEmpty, let balance = snapshot.balance {
-                // Hero Balance Display for pure balance providers (e.g. DeepSeek)
-                VStack(alignment: .leading, spacing: isCompactCards ? 4 : 6) {
-                    Text("可用余额")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
-
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(AppStore.exactCurrencyString(balance))
-                            .font(.system(size: heroFontSize, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .orbitNumericTransition()
-                            .foregroundColor(balance.totalBalance > 0 ? Color(nsColor: .systemGreen) : Color(nsColor: .systemRed))
-
-                        Text(balance.currency.uppercased())
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: cardSize.points(isCompactCards ? 9 : 12)) {
+            if hasBalanceOnly, let balance = snapshot.balance {
+                let extra = nonRedundantBalanceDetail(balance, paceNote: snapshot.paceNote)
+                PulsarBalanceReading(balance: balance, note: snapshot.paceNote.map(displayed), extraDetail: extra.map(displayed), size: cardSize)
+            } else if let primary {
+                VStack(alignment: .leading, spacing: cardSize.points(8)) {
+                    quotaReading(primary, title: displayed(primary.label), pool: provider.displayName, highlighted: true)
+                    if let detail = primary.detail, !detail.isEmpty {
+                        Text(verbatim: displayed(detail)).font(.system(size: cardSize.font(11))).monospacedDigit()
+                            .foregroundStyle(PulsarInk.muted).fixedSize(horizontal: false, vertical: true)
                     }
+                }.padding(.horizontal, 13).padding(.vertical, cardSize.points(13)).pulsarReadout()
+            } else if !snapshot.windows.isEmpty {
+                hiddenQuotaWindowsCompactRow
+            } else {
+                statusMessageRow(icon: "info.circle", color: PulsarInk.blue, message: "已连接，暂无额度记录")
+            }
 
-                    HStack(spacing: isNarrowLayout ? 8 : 12) {
-                        if let toppedUp = balance.toppedUpBalance {
-                            Label(
-                                "充值 \(AppStore.exactCurrencyString(amount: toppedUp, currency: balance.currency))",
-                                systemImage: "creditcard"
-                            )
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        }
-                        if let granted = balance.grantedBalance {
-                            Label(
-                                "赠送 \(AppStore.exactCurrencyString(amount: granted, currency: balance.currency))",
-                                systemImage: "gift"
-                            )
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        }
-                    }
-
-                    if let extraDetail = nonRedundantBalanceDetail(balance, paceNote: snapshot.paceNote) {
-                        Text(displayed(extraDetail))
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            } else if let primary = primaryWindow {
-                // Hero Remaining Percentage Display (Cursor / Grok / Kimi)
-                let showRemaining = settings.showRemainingPercent
-                let pctValue = showRemaining ? primary.remainingPercent : (100 - primary.remainingPercent)
-                let heroColor = OrbitTheme.quotaColor(remainingFraction: primary.remainingFraction, warnThreshold: warnThreshold)
-                let primaryCadence = nonRedundantCadenceBadge(for: primary, title: primary.label)
-
-                HStack(alignment: .bottom, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(displayed(primary.label))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                            if let cadence = primaryCadence, let tag = cadence.tagText {
-                                cadenceTagBadge(tag, tint: cadence.tint)
+            if !additional.isEmpty {
+                VStack(alignment: .leading, spacing: cardSize.points(isCompactCards ? 7 : 10)) {
+                    PulsarSectionLabel(title: provider == .kimi ? "其他周期" : "额度明细", symbol: "chart.bar.xaxis")
+                    ForEach(additional) { window in
+                        if window.id != additional.first?.id { Divider() }
+                        VStack(alignment: .leading, spacing: cardSize.points(4)) {
+                            quotaReading(window, title: displayed(window.label), pool: provider.displayName, highlighted: false)
+                            if let detail = window.detail, !detail.isEmpty {
+                                Text(verbatim: displayed(detail)).font(.system(size: cardSize.font(10.5))).monospacedDigit()
+                                    .foregroundStyle(PulsarInk.muted).fixedSize(horizontal: false, vertical: true)
                             }
-                        }
-
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("\(pctValue)%")
-                                .font(.system(size: heroFontSize, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .orbitNumericTransition()
-                                .foregroundColor(heroColor)
-                            Text(showRemaining ? "剩余可用" : "已使用")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    Spacer()
-
-                    if cfg.showResetFootnote {
-                        let resetText = Formatters.resetDisplayString(
-                            primary.resetAt,
-                            relative: settings.showResetRelative
-                        )
-                        if !resetText.isEmpty {
-                            Text(resetText)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.06))
-                                .clipShape(Capsule())
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
             }
-
-            // Visible Quota Windows / Lanes (honors showFiveHour / showWeekly while preserving non-5h/weekly lanes)
-            if !snapshot.windows.isEmpty {
-                if visibleWindows.isEmpty {
-                    hiddenQuotaWindowsCompactRow
-                } else {
-                    VStack(alignment: .leading, spacing: isCompactCards ? 5.5 : 8) {
-                        if visibleWindows.count >= 2 {
-                            HStack {
-                                Text("配额通道明细")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text("\(visibleWindows.count) 项")
-                                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                                    .monospacedDigit()
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-
-                        ForEach(visibleWindows) { window in
-                            let cadence = nonRedundantCadenceBadge(for: window, title: window.label)
-                            quotaWindowProgressRow(
-                                window,
-                                displayTitle: window.label,
-                                cadenceBadge: cadence,
-                                showDetail: true,
-                                contained: visibleWindows.count >= 2,
-                                highlightPrimary: visibleWindows.count >= 2 && window.isPrimary
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Supplementary Balance / Spend / Credits Card when windows are ALSO present (e.g. Cursor On-Demand / Credits)
-            if !snapshot.windows.isEmpty, let balance = snapshot.balance {
+            if !hasBalanceOnly, let balance = snapshot.balance {
                 supplementaryBalanceCard(balance, compact: isCompactCards)
             }
-
-            if let pace = snapshot.paceNote, !pace.isEmpty {
-                HStack(alignment: .top, spacing: 5) {
-                    Image(systemName: "speedometer")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                        .padding(.top, 1.5)
-                    Text(displayed(pace))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+            if !hasBalanceOnly, let pace = snapshot.paceNote, !pace.isEmpty {
+                // The Grok adapter puts a relative countdown at the end of its note.
+                // Use the meter's reset preference and keep only its team information here.
+                let note = provider == .grok ? pace.components(separatedBy: " · ").filter { $0.hasPrefix("团队") }.joined() : pace
+                if !note.isEmpty {
+                    Text(verbatim: displayed(note)).font(.system(size: cardSize.font(10.5))).foregroundStyle(PulsarInk.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-
-            if cfg.showResetFootnote,
-               let dualFootnote = focusFooterSummary(for: snapshot, visibleWindows: visibleWindows),
-               (provider == .claude || visibleWindows.filter({ $0.resetAt != nil }).count >= 2) {
-                HStack(spacing: 4.5) {
-                    Image(systemName: "clock")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundColor(.secondary.opacity(0.85))
-                    Text(displayed(dualFootnote.text))
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 2)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.035))
-                .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                .help(displayed(dualFootnote.tooltip))
+            if expanded {
+                quotaHistoryPanel(snapshot: snapshot, accountKey: key, preferredPool: .autoLowest,
+                                  width: max(200, popoverWidth - (isNarrowLayout ? 43 : 50)))
             }
-
-            if isCurveExpanded {
-                quotaHistoryPanel(snapshot: snapshot, accountKey: accountKey, preferredPool: .autoLowest, width: cardInnerWidth)
-                .transition(OrbitMotion.panelTransition)
-            }
-
-            HStack(spacing: 6) {
-                Text("最近同步：\(store.relativeTimeAgoString(since: fetchedAt))")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if canShowCurve {
-                    curveTogglePill(
-                        accountKey: accountKey,
-                        isExpanded: isCurveExpanded,
-                        compact: isNarrowLayout
-                    )
-                }
+            HStack(spacing: 7) {
+                Text(store.relativeTimeAgoString(since: fetchedAt) + "更新").lineLimit(1)
                 if provider.supportsAPIKeyConfig {
-                    let configured = store.apiKeyConfiguredMap[provider] ?? false
-                    Text(configured ? "密钥状态：已配置" : "密钥状态：未配置")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(configured ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange))
-                        .lineLimit(1)
+                    let configured = store.apiKeyConfiguredMap[provider] == true
+                    Label(configured ? "密钥已配置" : "待配置密钥", systemImage: "key")
+                        .foregroundStyle(configured ? PulsarInk.positive : PulsarPalette.warning)
                 }
-            }
+                Spacer(minLength: 1)
+                if !snapshot.windows.isEmpty {
+                    curveTogglePill(accountKey: key, isExpanded: expanded, compact: isNarrowLayout)
+                }
+            }.font(.system(size: cardSize.font(10))).foregroundStyle(PulsarInk.muted)
         }
-        .animation(OrbitMotion.snappy, value: isCurveExpanded)
+        .animation(OrbitMotion.snappy, value: expanded)
     }
 
     // MARK: - Quota Curve Helpers & Toggle Pill
@@ -3933,8 +3500,7 @@ public struct MenuBarView: View {
         }
 
         if snapshot.provider == .codex {
-            let core = snapshot.windows.filter { !$0.id.lowercased().hasPrefix("add_") }
-            let base = core.isEmpty ? snapshot.windows : core
+            let base = PulsarQuota.codexMain(snapshot.windows)
             let ordered = base.sorted { lhs, rhs in
                 if lhs.cadence.rawValue != rhs.cadence.rawValue {
                     return lhs.cadence.rawValue < rhs.cadence.rawValue
@@ -3953,7 +3519,7 @@ public struct MenuBarView: View {
         return (Array(ordered.prefix(2).map(\.id)), labels, nil)
     }
 
-    private func curveTogglePill(accountKey: String, isExpanded: Bool, compact: Bool) -> some View {
+    private func curveTogglePill(accountKey: String, isExpanded: Bool, compact: Bool, onDark: Bool = false) -> some View {
         Button {
             if isExpanded { expandedCurveAccountKeys.remove(accountKey) }
             else { expandedCurveAccountKeys.insert(accountKey) }
@@ -3961,48 +3527,49 @@ public struct MenuBarView: View {
             HStack(spacing: 3) {
                 Image(systemName: "chart.xyaxis.line")
                 Text(compact ? "曲线" : "额度曲线")
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down").font(.system(size: 8))
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down").font(.system(size: cardSize.font(8)))
             }
-            .font(.system(size: 10, weight: .medium)).contentShape(Rectangle())
+            .font(.system(size: cardSize.font(10), weight: .medium)).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).foregroundColor(.accentColor)
+        .buttonStyle(.plain).fixedSize().foregroundColor(onDark ? PulsarInk.sky : PulsarInk.blue)
         .help(isExpanded ? "收起额度消耗曲线" : "展开额度消耗与时段掉额曲线")
     }
 
     private func supplementaryBalanceCard(_ balance: BalanceInfo, compact: Bool) -> some View {
         let trimmedDetail = balance.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let useDetailAsTitle = !trimmedDetail.isEmpty && trimmedDetail.count <= 16
-        let titleText = useDetailAsTitle ? trimmedDetail : "费用 / 附加额度"
+        let titleText = PulsarQuota.isSpend(balance) ? "按量已消费" :
+            (trimmedDetail.hasPrefix("套餐剩余") ? "套餐剩余" : useDetailAsTitle ? trimmedDetail : "费用与额度")
 
-        return VStack(alignment: .leading, spacing: compact ? 3 : 5) {
+        return VStack(alignment: .leading, spacing: cardSize.points(compact ? 3 : 5)) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "creditcard")
-                    .font(.system(size: compact ? 10 : 11, weight: .medium))
+                    .font(.system(size: cardSize.font(compact ? 10 : 11), weight: .medium))
                     .foregroundColor(.secondary)
 
                 Text(displayed(titleText))
-                    .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
+                    .font(.system(size: cardSize.font(compact ? 10.5 : 11), weight: .semibold))
                     .foregroundColor(.primary.opacity(0.88))
                     .lineLimit(1)
 
                 Spacer(minLength: 6)
 
                 Text(AppStore.exactCurrencyString(balance))
-                    .font(.system(size: compact ? 11.5 : 13, weight: .bold, design: .rounded))
+                    .font(.system(size: cardSize.font(compact ? 11.5 : 13), weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(.primary)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(1).minimumScaleFactor(0.72).layoutPriority(1)
 
                 if !balance.currency.isEmpty {
                     Text(balance.currency.uppercased())
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: cardSize.font(9.5), weight: .semibold))
                         .foregroundColor(.secondary)
                 }
             }
 
             if !useDetailAsTitle && !trimmedDetail.isEmpty {
                 Text(displayed(trimmedDetail))
-                    .font(.system(size: compact ? 10 : 10.5))
+                    .font(.system(size: cardSize.font(compact ? 10 : 10.5)))
                     .monospacedDigit()
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4012,13 +3579,13 @@ public struct MenuBarView: View {
                 HStack(spacing: 10) {
                     if let toppedUp = balance.toppedUpBalance {
                         Text("充值 \(AppStore.exactCurrencyString(amount: toppedUp, currency: balance.currency))")
-                            .font(.system(size: 10))
+                            .font(.system(size: cardSize.font(10)))
                             .monospacedDigit()
                             .foregroundColor(.secondary)
                     }
                     if let granted = balance.grantedBalance {
                         Text("赠送 \(AppStore.exactCurrencyString(amount: granted, currency: balance.currency))")
-                            .font(.system(size: 10))
+                            .font(.system(size: cardSize.font(10)))
                             .monospacedDigit()
                             .foregroundColor(.secondary)
                     }
@@ -4026,7 +3593,7 @@ public struct MenuBarView: View {
             }
         }
         .padding(.horizontal, compact ? 8 : 10)
-        .padding(.vertical, compact ? 6 : 8)
+        .padding(.vertical, cardSize.points(compact ? 6 : 8))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.035))
         .overlay(
@@ -4034,33 +3601,6 @@ public struct MenuBarView: View {
                 .stroke(Color.primary.opacity(0.075), lineWidth: 0.7)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    private func nonRedundantCadenceBadge(for window: QuotaWindow, title: String) -> WindowCadence? {
-        let cadence = classifyCadence(for: window)
-        guard let tag = cadence.tagText else { return nil }
-        let lowerTitle = title.lowercased()
-        switch cadence {
-        case .fiveHour:
-            if lowerTitle.contains("5小时") || lowerTitle.contains("5 小时") || lowerTitle.contains("5h") {
-                return nil
-            }
-        case .weekly:
-            if lowerTitle.contains("周") || lowerTitle.contains("7天") || lowerTitle.contains("7d") || lowerTitle.contains("week") {
-                return nil
-            }
-        case .daily:
-            if lowerTitle.contains("每日") || lowerTitle.contains("1天") || lowerTitle.contains("24小时") || lowerTitle.contains("daily") {
-                return nil
-            }
-        case .monthly:
-            if lowerTitle.contains("月") || lowerTitle.contains("30天") || lowerTitle.contains("month") {
-                return nil
-            }
-        case .other:
-            return nil
-        }
-        return tag.isEmpty ? nil : cadence
     }
 
     private func nonRedundantBalanceDetail(_ balance: BalanceInfo, paceNote: String?) -> String? {
@@ -4084,22 +3624,15 @@ public struct MenuBarView: View {
     }
 
     private func unconfiguredRecoveryCard(provider: ProviderID, message: String) -> some View {
-        let iconName = (provider == .claude) ? "terminal.fill" : "key.fill"
-        let tint = (provider == .claude) ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange)
+        let iconName = provider.supportsAPIKeyConfig ? "key.fill" : provider == .cursor ? "person.crop.circle" : "terminal.fill"
+        let tint = PulsarPalette.warning
 
         return VStack(alignment: .leading, spacing: 10) {
             statusMessageRow(icon: iconName, color: tint, message: message)
 
             HStack(spacing: 8) {
-                if provider == .claude {
-                    Button {
-                        Task { await store.refreshProvider(.claude, userInitiated: true) }
-                    } label: {
-                        Label("重新读取本地缓存", systemImage: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                if provider == .grok {
+                    grokLoginAction
                 } else if provider.supportsAPIKeyConfig {
                     Button {
                         withAnimation(OrbitMotion.snappy) {
@@ -4120,6 +3653,17 @@ public struct MenuBarView: View {
                 .controlSize(.small)
             }
         }
+    }
+
+    private var grokLoginAction: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("grok login", forType: .string)
+        } label: {
+            Label("复制登录命令", systemImage: "doc.on.doc")
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .help("复制 grok login，在终端登录 Grok CLI 后刷新")
     }
 
     private func errorRecoveryCard(
@@ -4153,6 +3697,9 @@ public struct MenuBarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
+                if provider == .grok, case .reauthRequired = store.primarySnapshot(for: .grok)?.status {
+                    grokLoginAction
+                }
                 if provider.supportsAPIKeyConfig {
                     Button("更新 API Key") {
                         withAnimation(OrbitMotion.snappy) {
@@ -4206,122 +3753,20 @@ public struct MenuBarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    // MARK: - Reusable Quota Progress Row & Badges
+    // MARK: - Plans and status
 
-    @ViewBuilder
-    private func quotaWindowProgressRow(
-        _ window: QuotaWindow,
-        displayTitle: String? = nil,
-        cadenceBadge: WindowCadence? = nil,
-        showDetail: Bool = false,
-        contained: Bool = false,
-        highlightPrimary: Bool = false
-    ) -> some View {
-        let showRemaining = settings.showRemainingPercent
-        let fillFraction = showRemaining ? window.remainingFraction : (1.0 - window.remainingFraction)
-        let barColor = OrbitTheme.quotaColor(remainingFraction: window.remainingFraction, warnThreshold: warnThreshold)
-        let pctText = Formatters.percentString(remainingFraction: window.remainingFraction, showRemaining: showRemaining)
-        let resetText = accountCardConfig.showResetFootnote
-            ? Formatters.resetDisplayString(window.resetAt, relative: settings.showResetRelative)
-            : ""
-        let titleText = displayTitle ?? window.label
-
-        let content = VStack(alignment: .leading, spacing: isCompactCards ? 3 : 4.5) {
-            HStack(alignment: .center, spacing: 5) {
-                Text(displayed(titleText))
-                    .font(.system(size: 11, weight: highlightPrimary ? .semibold : .medium))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if let cadence = cadenceBadge, let tag = cadence.tagText {
-                    cadenceTagBadge(tag, tint: cadence.tint)
-                }
-
-                Spacer(minLength: 4)
-
-                if !resetText.isEmpty {
-                    Text(resetText)
-                        .font(.system(size: 10))
-                        .monospacedDigit()
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-
-                Text(pctText)
-                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .orbitNumericTransition()
-                    .foregroundColor(barColor)
-                    .frame(minWidth: 34, alignment: .trailing)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-
-            OrbitAnimatedProgressBar(
-                fraction: fillFraction,
-                tint: barColor,
-                trackColor: Color.primary.opacity(0.10),
-                height: isCompactCards ? 5 : 6,
-                minFillWidth: 4
-            )
-
-            if showDetail, let detail = window.detail, !detail.isEmpty {
-                Text(displayed(detail))
-                    .font(.system(size: 10.5))
-                    .monospacedDigit()
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-
-        if contained {
-            content
-                .padding(.horizontal, isCompactCards ? 7.5 : 9)
-                .padding(.vertical, isCompactCards ? 5 : 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(highlightPrimary ? Color.accentColor.opacity(0.055) : Color.primary.opacity(0.03))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(
-                            highlightPrimary ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.065),
-                            lineWidth: 0.65
-                        )
-                )
-        } else {
-            content
-        }
-    }
-
-    private func planBadge(_ plan: PlanInfo) -> some View {
-        let tint = OrbitTheme.planTint(plan.kind)
-        return Text(displayed(plan.displayName.uppercased()))
-            .font(.system(size: 9, weight: .bold, design: .rounded))
-            .foregroundColor(tint)
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 1.5)
-            .background(tint.opacity(0.14))
-            .clipShape(Capsule())
-            .lineLimit(1)
+    private func planBadge(_ plan: PlanInfo, provider: ProviderID, onDark: Bool) -> some View {
+        let label = displayed(provider == .codex ? CodexPlan.displayName(plan) : plan.displayName)
+        let tint = onDark ? (plan.kind == .max ? PulsarInk.mint : PulsarInk.sky) :
+            (plan.kind == .max || plan.kind == .ultra ? PulsarInk.positive : PulsarInk.blue)
+        return Text(verbatim: label).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
+            .lineLimit(1).truncationMode(.middle)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(tint.opacity(onDark ? 0.13 : 0.085), in: RoundedRectangle(cornerRadius: 4))
+            .frame(maxWidth: min(160, popoverWidth * 0.31), alignment: .leading)
             .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func sourceBadge(_ label: String, isStale: Bool) -> some View {
-        HStack(spacing: 3) {
-            Text(displayed(label))
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundColor(.secondary)
-            if isStale {
-                Text("缓存")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(Color(nsColor: .systemOrange))
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Color.primary.opacity(0.06))
-        .clipShape(Capsule())
+            .help(label)
     }
 
     private func statusMessageRow(icon: String, color: Color, message: String) -> some View {
@@ -4502,8 +3947,8 @@ public struct MenuBarView: View {
             }
         }
         .padding(.horizontal, isNarrowLayout ? 10 : 13)
-        .padding(.top, 7)
-        .padding(.bottom, 9)
+        .padding(.vertical, 8)
+        .background(PulsarInk.canvas)
     }
 }
 

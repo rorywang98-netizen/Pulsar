@@ -2,8 +2,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-TEST_BIN="$(mktemp -t roryorbit-test)"
-trap 'rm -f "$TEST_BIN"' EXIT
+source "$ROOT/scripts/swift-sdk.sh"
+TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/roryorbit-test.XXXXXXXX")"
+trap 'rm -rf "$TEST_DIR"' EXIT
+TEST_BIN="$TEST_DIR/RoryOrbitTests"
+mkdir -p "$TEST_DIR/home"
 
 shopt -s nullglob
 LIB_SOURCES=()
@@ -35,4 +38,4 @@ xcrun swiftc \
   "${TEST_SOURCES[@]}" \
   -o "$TEST_BIN"
 
-"$TEST_BIN"
+HOME="$TEST_DIR/home" CFFIXED_USER_HOME="$TEST_DIR/home" "$TEST_BIN"

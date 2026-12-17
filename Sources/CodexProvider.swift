@@ -470,6 +470,7 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
             if existing.email.isEmpty && !ident.email.isEmpty { existing.email = ident.email }
             if existing.displayName.isEmpty && !ident.displayName.isEmpty { existing.displayName = ident.displayName }
             if existing.plan == nil { existing.plan = ident.plan }
+            if let picture = ident.avatarURL { existing.avatarURL = picture }
             existing.isActiveLive = true
             registry.upsertAccount(existing)
         } else {
@@ -481,7 +482,8 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
                     displayName: ident.displayName,
                     plan: ident.plan,
                     addedAt: Date(),
-                    isActiveLive: true
+                    isActiveLive: true,
+                    avatarURL: ident.avatarURL
                 )
             )
         }
@@ -505,13 +507,46 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
             displayName: ident.displayName,
             plan: ident.plan,
             addedAt: Date(),
-            isActiveLive: true
+            isActiveLive: true,
+            avatarURL: ident.avatarURL
         )
     }
 
-    // MARK: - Isolated Add-Account Login (`CODEX_HOME=<0700-tmp> codex login`)
+    // MARK: - Isolated Add-Account Login (CODEX_HOME=<0700-tmp> codex login [--device-auth])
 
+    /// Fixed CLI arguments for the isolated login. Device-code mode prints a link + one-time code
+    /// instead of waiting for a localhost browser callback.
+    public static func isolatedLoginArguments(deviceAuth: Bool) -> [String] {
+        var args = ["login"]
+        if deviceAuth {
+            args.append("--device-auth")
+        }
+        args.append(contentsOf: ["-c", "cli_auth_credentials_store=\"file\""])
+        return args
+    }
+
+    /// Protocol entry point: legacy browser-callback login (kept as the fallback path).
     public func addAccount() async throws -> AccountRecord {
+        try await addAccountWithBrowserLogin()
+    }
+
+    public func addAccountWithBrowserLogin() async throws -> AccountRecord {
+        try await performIsolatedAddAccount(deviceAuth: false, cancellation: nil, onPrompt: nil)
+    }
+
+    /// Device-code login. onPrompt receives the verification link + one-time code once (memory only).
+    public func addAccountWithDeviceCode(
+        cancellation: CodexLoginCancellation,
+        onPrompt: @escaping @Sendable (CodexDeviceCodePrompt) -> Void
+    ) async throws -> AccountRecord {
+        try await performIsolatedAddAccount(deviceAuth: true, cancellation: cancellation, onPrompt: onPrompt)
+    }
+
+    private func performIsolatedAddAccount(
+        deviceAuth: Bool,
+        cancellation: CodexLoginCancellation?,
+        onPrompt: (@Sendable (CodexDeviceCodePrompt) -> Void)?
+    ) async throws -> AccountRecord {
         guard let codexBin = resolveCodexCLIBinary() else {
             throw ProviderAdapterError.operationFailed("未找到 codex 可执行文件，请先安装 Codex CLI 或 ChatGPT 桌面端")
         }
@@ -529,11 +564,18 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
         childEnv["CODEX_HOME"] = tmpDir.path
         childEnv["PATH"] = buildEnrichedPATH(existing: childEnv["PATH"])
 
-        let exitCode = try await runIsolatedCodexLogin(
+        let outcome = try await CodexIsolatedLoginRunner.run(
             binaryURL: codexBin,
+            arguments: Self.isolatedLoginArguments(deviceAuth: deviceAuth),
             environment: childEnv,
-            timeoutSeconds: 300
+            timeoutSeconds: deviceAuth ? CodexDeviceAuthParser.loginTimeoutSeconds : 300,
+            timeoutMessage: deviceAuth ? "Codex 设备码登录超时（15 分钟），一次性码已失效" : "Codex 登录超时（5 分钟）",
+            captureDeviceCode: deviceAuth,
+            codeEmissionTimeoutSeconds: deviceAuth ? CodexDeviceAuthParser.codeEmissionTimeoutSeconds : nil,
+            cancellation: cancellation,
+            onPrompt: onPrompt
         )
+        let exitCode = outcome.exitCode
         guard exitCode == 0 else {
             throw ProviderAdapterError.authenticationRequired("Codex 登录未完成或被取消 (exit=\(exitCode))")
         }
@@ -554,7 +596,8 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
             displayName: parsed.identity.displayName,
             plan: parsed.identity.plan,
             addedAt: Date(),
-            isActiveLive: false
+            isActiveLive: false,
+            avatarURL: parsed.identity.avatarURL
         )
     }
 
@@ -607,67 +650,34 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
         return merged.joined(separator: ":")
     }
 
-    private func runIsolatedCodexLogin(
-        binaryURL: URL,
-        environment: [String: String],
-        timeoutSeconds: TimeInterval
-    ) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = binaryURL
-                proc.arguments = ["login", "-c", "cli_auth_credentials_store=\"file\""]
-                proc.environment = environment
-                // Never echo stdout/stderr (prevents accidental secret leaks).
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                proc.standardInput = FileHandle.nullDevice
-
-                do {
-                    try proc.run()
-                } catch {
-                    continuation.resume(throwing: ProviderAdapterError.operationFailed("启动 codex login 失败"))
-                    return
-                }
-
-                let deadline = Date().addingTimeInterval(timeoutSeconds)
-                while proc.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.2)
-                }
-
-                if proc.isRunning {
-                    proc.terminate()
-                    let graceDeadline = Date().addingTimeInterval(2.0)
-                    while proc.isRunning && Date() < graceDeadline {
-                        Thread.sleep(forTimeInterval: 0.1)
-                    }
-                    continuation.resume(throwing: ProviderAdapterError.operationFailed("Codex 登录超时（5 分钟）"))
-                    return
-                }
-
-                continuation.resume(returning: proc.terminationStatus)
-            }
-        }
-    }
-
     // MARK: - Quota Pipeline (`wham/usage` + `wham/rate-limit-reset-credits` + Strict Refresh Ownership)
 
     public func fetchQuota(for account: AccountRecord, isActiveLive: Bool) async -> QuotaSnapshot {
+        await fetchQuotaAndAvatar(for: account, isActiveLive: isActiveLive).snapshot
+    }
+
+    /// Reuse only the identity already read by the normal quota operation. No extra vault reads.
+    func fetchQuotaAndAvatar(for account: AccountRecord, isActiveLive: Bool) async
+        -> (snapshot: QuotaSnapshot, avatarURL: String?) {
         // Re-check live identity to guarantee we NEVER consume the live account's single-use refresh token!
         let liveCred = readLiveCredential()
         let effectivelyLive = isActiveLive || (liveCred?.identity.canonicalAccountId == account.id)
 
+        var picture: String?
+        let snapshot: QuotaSnapshot
         if effectivelyLive {
-            return await fetchLiveAccountQuotaReadOnly(account: account, liveCred: liveCred)
+            snapshot = await fetchLiveAccountQuotaReadOnly(account: account, liveCred: liveCred, picture: &picture)
+        } else {
+            snapshot = await fetchInactiveVaultAccountQuota(account: account, picture: &picture)
         }
-
-        return await fetchInactiveVaultAccountQuota(account: account)
+        return (snapshot, picture)
     }
 
     /// Strict read-only quota fetch for the currently active live Codex account (ZERO `/oauth/token` refresh calls).
     private func fetchLiveAccountQuotaReadOnly(
         account: AccountRecord,
-        liveCred: StoredCodexCredential?
+        liveCred: StoredCodexCredential?,
+        picture: inout String?
     ) async -> QuotaSnapshot {
         let cred: StoredCodexCredential?
         if let liveCred, liveCred.identity.canonicalAccountId == account.id {
@@ -685,6 +695,7 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
             )
         }
 
+        picture = cred.identity.canonicalAccountId == account.id ? cred.identity.avatarURL : nil
         if Self.isJWTExpired(cred.accessToken, marginSeconds: 15) {
             return .reauthRequired(
                 provider: .codex,
@@ -723,7 +734,7 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
 
     /// Inactive vaulted account quota fetch: may refresh expired token AFTER re-verifying it is not live,
     /// persisting rotated refresh_token to Keychain immediately BEFORE any next request.
-    private func fetchInactiveVaultAccountQuota(account: AccountRecord) async -> QuotaSnapshot {
+    private func fetchInactiveVaultAccountQuota(account: AccountRecord, picture: inout String?) async -> QuotaSnapshot {
         guard var cred = (try? readVaultCredential(accountId: account.id)) else {
             return .unconfigured(
                 provider: .codex,
@@ -733,12 +744,14 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
             )
         }
 
+        picture = cred.identity.canonicalAccountId == account.id ? cred.identity.avatarURL : nil
         if Self.isJWTExpired(cred.accessToken, marginSeconds: 60) {
             switch await refreshInactiveCredentialSafely(accountId: account.id, current: cred) {
             case .refreshed(let updated):
                 cred = updated
+                if cred.identity.canonicalAccountId == account.id { picture = cred.identity.avatarURL ?? picture }
             case .becameLive(let liveCred):
-                return await fetchLiveAccountQuotaReadOnly(account: account, liveCred: liveCred)
+                return await fetchLiveAccountQuotaReadOnly(account: account, liveCred: liveCred, picture: &picture)
             case .reauthRequired(let msg):
                 return .reauthRequired(provider: .codex, accountId: account.id, sourceLabel: "Vault", message: msg)
             case .failed(let msg):
@@ -751,9 +764,10 @@ public final class CodexProvider: ProviderAdapter, @unchecked Sendable {
             switch await refreshInactiveCredentialSafely(accountId: account.id, current: cred) {
             case .refreshed(let updated):
                 cred = updated
+                if cred.identity.canonicalAccountId == account.id { picture = cred.identity.avatarURL ?? picture }
                 usageRes = await requestWhamUsage(credential: cred)
             case .becameLive(let liveCred):
-                return await fetchLiveAccountQuotaReadOnly(account: account, liveCred: liveCred)
+                return await fetchLiveAccountQuotaReadOnly(account: account, liveCred: liveCred, picture: &picture)
             case .reauthRequired(let msg):
                 return .reauthRequired(provider: .codex, accountId: account.id, sourceLabel: "Vault", message: msg)
             case .failed(let msg):
